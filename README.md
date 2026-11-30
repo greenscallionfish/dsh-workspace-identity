@@ -42,11 +42,40 @@ working-directory: directory does not exist: "D:\old"; the current working direc
 
 ## 安装
 
+**方式一：从本地目录链接**（开发/自用最方便）
+
 ```sh
-dsh plugin --profile <profile> add link:<本目录>
+dsh plugin --profile <profile> add link:<本目录绝对路径，用正斜杠>
 ```
 
-或在 DSH 的插件管理里添加本地目录。
+例如 Windows 上实际用过的写法：
+
+```powershell
+dsh plugin --profile desktop add link:D:/mini_project/dsh-workspace-identity
+```
+
+**方式二：从 GitHub 安装**（仓库已公开后）
+
+```sh
+dsh plugin --profile <profile> add github:<用户名>/dsh-workspace-identity
+```
+
+**方式三：在 DSH 界面里装**
+设置 → 插件 → 添加插件，填入上面任一 spec。
+
+> ⚠️ **装完需要重启 DSH**。插件是宿主侧代码，热重载只换客户端 bundle；首次安装或升级后
+> 都要重启一次才会加载新的 `index.js`。
+>
+> ⚠️ `github:` 方式要求仓库是 **Public**（私有仓库需要凭据，容易失败）。
+>
+> `<profile>` 是本机 profile 名，Windows 桌面版一般为 `desktop`，可用
+> `dsh plugin --profile desktop --help` 确认。
+
+## 安装后验证
+
+1. 在任意工作区里正常对话一轮 → 工作区根目录会出现 `.dsh-workspace-id`
+2. `~/.dsh/workspace-identity/records.json` 里应出现 `"<路径>": "<UUID>"`
+3. 把该文件夹改名后继续对话 → 不再报 `working-directory: directory does not exist`
 
 ## 许可
 
