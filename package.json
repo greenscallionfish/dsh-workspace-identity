@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "0.2.0",
-  "description": "让 DSH 会话在工作区文件夹被外部改名后继续工作：身份标记 + 主动轮询自愈",
+  "version": "0.2.1",
+  "description": "仅修复运行中会话的 cwd：工作区被外部改名后让当前这一轮不报错（正式搬家请用 dsh-workspace-mover）",
   "type": "module",
   "main": "index.js",
   "exports": {
