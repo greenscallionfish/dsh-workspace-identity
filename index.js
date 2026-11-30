@@ -1,18 +1,21 @@
 /**
  * dsh-workspace-identity
  *
- * DSH binds a session to a workspace by its path string. Rename that folder in
- * Explorer and both the session header `cwd` and the workspace registry point at a
- * directory that no longer exists — the next turn fails with
+ * DSH binds a session to a workspace by its path string. Rename that folder in Explorer
+ * and either the session header `cwd` or the workspace registry points at a directory
+ * that no longer exists — the next turn fails with
  * `working-directory: directory does not exist`.
  *
- * This plugin gives every workspace a stable identity file (`.dsh-workspace-id`) and
- * remembers `path → id`. Before each turn, if the session's directory is gone, it looks
- * for a sibling folder carrying the same id and re-binds the session to it
- * (`workingDirectory.set`), so the turn proceeds instead of failing.
+ * DSH validates the directory *before* `agent/pre-step` runs, so healing at pre-step is
+ * too late. This plugin instead polls live agents and repairs the working directory as
+ * soon as the folder disappears, so the guard never sees a missing path.
  *
- * Deliberately narrow: it does not move folders, rewrite session logs, or touch the
- * workspace registry. It only repairs the running session's working directory.
+ * Identity: every workspace carries a `.dsh-workspace-id` file (UUID) and
+ * `~/.dsh/workspace-identity/records.json` maps `path → UUID`. When a path vanishes, the
+ * new folder is located by matching that UUID among siblings.
+ *
+ * Narrow on purpose: it does not move folders, rewrite session logs, or touch the
+ * workspace registry.
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -21,7 +24,7 @@ import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 
 export const name = 'workspace-identity'
-export const inject = ['workingDirectory']
+export const inject = ['workingDirectory', 'agents']
 
 const MARKER = '.dsh-workspace-id'
 const MAX_RECORDS = 500
@@ -142,21 +145,50 @@ export async function heal(ctx, agent, { depth = 2 } = {}) {
   return found
 }
 
-export function apply(ctx, config = {}) {
-  const depth = Number(config.searchDepth ?? 2)
-
-  const attempt = async (agent) => {
-    try {
-      const healed = await heal(ctx, agent, { depth })
-      if (healed) ctx.logger?.info?.(`workspace-identity: 工作区已改名，会话切换到 ${healed}`)
-    } catch (error) {
-      ctx.logger?.warn?.(`workspace-identity: 自愈失败 ${String(error?.message ?? error)}`)
-    }
+/** One polling pass over every live agent. Returns the repairs performed. */
+export async function sweep(ctx, { depth = 2 } = {}) {
+  let agents = []
+  try {
+    agents = ctx.agents?.list?.() ?? []
+  } catch {
+    return []
   }
 
-  // Run before the turn's directory check so a renamed folder never reaches the guard.
-  ctx.on('agent/pre-step', async (payload, next) => {
-    if (payload?.agent) await attempt(payload.agent)
-    return next()
-  }, true)
+  const repaired = []
+  for (const agent of agents) {
+    try {
+      const healed = await heal(ctx, agent, { depth })
+      if (healed) repaired.push({ session: agent.session?.id, path: healed })
+    } catch {
+      /* one bad agent must not stop the sweep */
+    }
+  }
+  return repaired
+}
+
+export function apply(ctx, config = {}) {
+  const depth = Number(config.searchDepth ?? 2)
+  const intervalMs = Math.max(500, Number(config.pollIntervalMs ?? 2000))
+
+  // Repair before the user's next turn reaches the directory guard.
+  ctx.effect(() => {
+    let running = false
+    const tick = async () => {
+      if (running) return
+      running = true
+      try {
+        const repaired = await sweep(ctx, { depth })
+        for (const item of repaired) {
+          ctx.logger?.info?.(`workspace-identity: 工作区已改名，会话 ${item.session} 切换到 ${item.path}`)
+        }
+      } catch {
+        /* polling must never throw into the host loop */
+      } finally {
+        running = false
+      }
+    }
+    const timer = setInterval(tick, intervalMs)
+    void tick()
+    return () => clearInterval(timer)
+  }, 'workspace-identity.poll()')
 }

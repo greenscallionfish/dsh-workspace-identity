@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "0.1.0",
-  "description": "让 DSH 会话在工作区文件夹被外部改名后仍能继续工作：按身份标记自动找回新路径",
+  "version": "0.2.0",
+  "description": "让 DSH 会话在工作区文件夹被外部改名后继续工作：身份标记 + 主动轮询自愈",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -11,6 +11,7 @@
     "index.js",
     "cordis.patch.yml",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "dsh": {
