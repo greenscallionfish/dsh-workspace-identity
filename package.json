@@ -1,0 +1,43 @@
+{
+  "name": "dsh-workspace-identity",
+  "version": "0.1.0",
+  "description": "让 DSH 会话在工作区文件夹被外部改名后仍能继续工作：按身份标记自动找回新路径",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "workspace",
+    "rename"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/greenscallionfish/dsh-workspace-identity.git"
+  },
+  "bugs": {
+    "url": "https://github.com/greenscallionfish/dsh-workspace-identity/issues"
+  },
+  "homepage": "https://github.com/greenscallionfish/dsh-workspace-identity#readme"
+}

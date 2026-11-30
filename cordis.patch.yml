@@ -1,0 +1,3 @@
+- insert:
+    - id: workspace-identity
+      name: 'dsh-workspace-identity'
