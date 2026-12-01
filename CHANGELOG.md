@@ -1,5 +1,24 @@
 # 更新记录
 
+## [0.7.1] — 2026-12-01
+
+### Fixed — 严重：0.7.0 会导致 DSH 无法启动
+
+- **崩溃原因**：`reconcileSessionHeaders()` 直接读取 `ctx.sessionPersistence`，但它没有写进
+  `inject`。Cordis 对这种访问会**同步抛错**（`cannot get property "sessionPersistence" without inject`），
+  而这个调用发生在 `ctx.effect` 回调里 → 异常冒到宿主 → `dsh: fatal load failure` → 应用起不来。
+- **修复**：
+  1. 一律通过 `ctx.get(name)` 探测可选服务（Cordis 官方的安全访问方式，mover 的 `peekService` 同款），
+     try/catch 兜底，不再直接读属性。
+  2. `reconcileSessionHeaders` 整体包 try/catch，任何异常都降级为空结果。
+  3. `apply()` 里的 `ctx.effect` / `ctx.on` 注册都套上 `safe()`，**注册期异常绝不会再冒到宿主**。
+- **回归测试** `test/crash.mjs`（6 项）：构造一个"未注入即抛错"的敌对 Cordis 上下文，
+  验证 `apply()` 不抛错、会话头修复降级、核心 helper 安全。已纳入 `npm test`。
+
+### 教训
+
+启动时跑的异步补偿逻辑，**永远不能假设服务一定可读**；宁可这次不修，也不能让宿主起不来。
+
 ## [0.7.0] — 2026-12-01
 
 ### Changed

@@ -458,7 +458,25 @@ export function ensureOldPathJunction(oldPath, newPath) {
  * @returns {Promise<{repaired: string[], skipped: Array<{id: string, reason: string}>}>}
  */
 export async function reconcileSessionHeaders(ctx) {
-  const get = (name) => ctx?.[name] ?? (typeof ctx?.get === 'function' ? ctx.get(name) : undefined)
+  // Cordis throws on reading a service that was never injected, and that throw would
+  // escape apply() and turn into a fatal host load failure. Probe through ctx.get only.
+  const get = (name) => {
+    try {
+      if (typeof ctx?.get === 'function') return ctx.get(name)
+    } catch {
+      /* inactive context or unknown service */
+    }
+    return undefined
+  }
+
+  try {
+    return await reconcileSessionHeadersInner(ctx, get)
+  } catch {
+    return { repaired: [], skipped: [{ id: '*', reason: '会话持久化服务不可用' }] }
+  }
+}
+
+async function reconcileSessionHeadersInner(ctx, get) {
   const persistence = get('sessionPersistence')
   const registry = get('workspaceRegistry')
   const repaired = []
@@ -697,6 +715,19 @@ export function apply(ctx, config = {}) {
   const junction = config.createJunction === true
   const repairHeaders = config.repairSessionHeaders !== false
   const intervalMs = Math.max(500, Number(config.pollIntervalMs ?? 2000))
+  // Never let a registration/lifecycle race escalate into a host fatal load failure.
+  const safe = (fn, label) => {
+    try {
+      return fn();
+    } catch (error) {
+      try {
+        ctx.logger?.warn?.(`workspace-identity: ${label} 注册失败 ${String(error?.message ?? error)}`);
+      } catch {
+        /* logging must not throw either */
+      }
+      return undefined;
+    }
+  };
   const warned = new Set()
   const warnOnce = (message) => {
     if (warned.has(message)) return
@@ -708,7 +739,7 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  ctx.effect(() => {
+  safe(() => ctx.effect(() => {
     // Stale records are dropped — but never a path some workspace still points at,
     // because that record is how we recognise where the folder went.
     try {
@@ -814,11 +845,11 @@ export function apply(ctx, config = {}) {
     const timer = setInterval(tick, intervalMs)
     void tick()
     return () => clearInterval(timer)
-  }, 'workspace-identity.poll()')
+  }, 'workspace-identity.poll()'), 'poll')
 
   // Earliest possible moment for a session: heal before its first turn reaches the
   // directory guard. `agent/created` fires before any step of the new agent.
-  ctx.on('agent/created', async (payload) => {
+  safe(() => ctx.on('agent/created', async (payload) => {
     const agent = payload?.agent ?? payload
     try {
       const result = await heal(ctx, agent, { depth, repoint })
@@ -828,5 +859,5 @@ export function apply(ctx, config = {}) {
     } catch {
       /* never throw into the host loop */
     }
-  })
+  }), 'agent/created')
 }
