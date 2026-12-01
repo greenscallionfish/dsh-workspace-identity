@@ -23,6 +23,7 @@ import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
+import { zstdDecompressSync } from 'node:zlib'
 
 export const name = 'workspace-identity'
 export const inject = ['workingDirectory', 'agents', 'workspaceRegistry']
@@ -45,6 +46,103 @@ function registryFile() {
 
 function normalize(value) {
   return String(value ?? '').replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+/**
+ * Remember "old path → new path" for every repoint we perform.
+ *
+ * Needed at startup: a rename drops the sessions out of the workspace record, so the
+ * header reconciler cannot find them through `sessionIds`; the scan needs to know which
+ * new folder an orphaned session header belongs to.
+ */
+function renamesPath() {
+  return join(dshHome(), 'workspace-identity', 'renames.json')
+}
+
+export function readRenames() {
+  try {
+    const raw = JSON.parse(readFileSync(renamesPath(), 'utf8'))
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
+export function recordRename(oldPath, newPath) {
+  if (!oldPath || !newPath) return
+  if (normalize(oldPath) === normalize(newPath)) return
+  const all = readRenames()
+  all[oldPath] = newPath
+  const keys = Object.keys(all)
+  if (keys.length > 200) {
+    for (const key of keys.slice(0, keys.length - 200)) delete all[key]
+  }
+  try {
+    mkdirSync(dirname(renamesPath()), { recursive: true })
+    writeFileSync(renamesPath(), JSON.stringify(all, null, 2), 'utf8')
+  } catch {
+    /* best effort */
+  }
+}
+
+/** Read the header line of one stored session log (zstd frame 0 or plain JSONL). */
+function readStoredHeader(logPath) {
+  let buf
+  try {
+    buf = readFileSync(logPath)
+  } catch {
+    return null
+  }
+  let text
+  try {
+    text = buf.length >= 4 && buf.readUInt32LE(0) === 0xfd2fb528 ? zstdDecompressSync(buf).toString('utf8') : buf.toString('utf8')
+  } catch {
+    return null
+  }
+  const line = text.split('\n')[0]
+  if (!line) return null
+  try {
+    const header = JSON.parse(line)
+    return header && typeof header === 'object' ? header : null
+  } catch {
+    return null
+  }
+}
+
+/** Every stored session on disk, with its header cwd — independent of sessionIds. */
+export function scanStoredSessions() {
+  const root = join(dshHome(), 'sessions')
+  const found = []
+  let projects = []
+  try {
+    projects = readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+  } catch {
+    return found
+  }
+  for (const project of projects) {
+    let dirs = []
+    try {
+      dirs = readdirSync(join(root, project.name), { withFileTypes: true }).filter((entry) => entry.isDirectory())
+    } catch {
+      continue
+    }
+    for (const dir of dirs) {
+      const sessionDir = join(root, project.name, dir.name)
+      let files = []
+      try {
+        files = readdirSync(sessionDir).filter((file) => file.startsWith('session.') && (file.endsWith('.jsonl.zstd') || file.endsWith('.jsonl')))
+      } catch {
+        continue
+      }
+      for (const file of files) {
+        const logPath = join(sessionDir, file)
+        const header = readStoredHeader(logPath)
+        if (!header?.id) continue
+        found.push({ id: header.id, cwd: header.cwd, logPath, header })
+      }
+    }
+  }
+  return found
 }
 
 function readRecords() {
@@ -295,6 +393,7 @@ export async function heal(ctx, agent, { depth = 2, repoint = true, junction = f
 
   // Keep the old path resolvable so the sandbox root (session header cwd) still works
   // for the session that is running right now.
+  recordRename(cwd, found)
   const linked = junction ? ensureOldPathJunction(cwd, found) : false
 
   return { from: cwd, to: found, registry, junction: linked }
@@ -486,6 +585,18 @@ async function reconcileSessionHeadersInner(ctx, get) {
     return { repaired, skipped: [{ id: '*', reason: '会话持久化服务不可用' }] }
   }
 
+  // Never rewrite a session that is open right now: the host holds its append handle and
+  // a second writer would split the log. Startup is safe because no agent exists yet.
+  const liveIds = new Set()
+  try {
+    for (const agent of get('agents')?.list?.() ?? []) {
+      const id = agent?.session?.id
+      if (id) liveIds.add(id)
+    }
+  } catch {
+    /* no agent service: nothing is live */
+  }
+
   const workspaces = []
   try {
     for (const entity of registry?.list?.() ?? []) {
@@ -508,6 +619,7 @@ async function reconcileSessionHeadersInner(ctx, get) {
   for (const workspace of workspaces) {
     if (!workspace.path || !existsSync(workspace.path)) continue
     for (const sessionId of workspace.sessionIds) {
+      if (liveIds.has(sessionId)) continue
       try {
         if (persistence.hasPendingSession?.(sessionId)) {
           skipped.push({ id: sessionId, reason: '会话有未落盘的写入' })
@@ -570,6 +682,67 @@ async function reconcileSessionHeadersInner(ctx, get) {
       } catch (error) {
         skipped.push({ id: sessionId, reason: String(error?.message ?? error) })
       }
+    }
+  }
+
+  // Second pass — sessions that already dropped out of every workspace record: a rename
+  // empties `sessionIds`, so the loop above never sees them. Walk the stored session logs
+  // instead and map the dead header cwd through the recorded renames.
+  const renames = readRenames()
+  const done = new Set(repaired)
+  for (const stored of scanStoredSessions()) {
+    if (done.has(stored.id) || liveIds.has(stored.id)) continue
+    const headerCwd = stored.header?.cwd
+    if (typeof headerCwd !== 'string' || existsSync(headerCwd)) continue
+
+    const target =
+      renames[headerCwd] ??
+      Object.entries(renames).find(([old]) => normalize(old) === normalize(headerCwd))?.[1]
+    if (!target || !existsSync(target)) {
+      skipped.push({ id: stored.id, reason: '旧路径已消失且没有改名记录，无法判断新位置' })
+      continue
+    }
+
+    try {
+      const storedLog = await persistence.readStoredLog(stored.logPath, stored.id)
+      try {
+        copyFileSync(stored.logPath, `${stored.logPath}.before-repair.bak`)
+      } catch {
+        skipped.push({ id: stored.id, reason: '备份失败，已跳过' })
+        continue
+      }
+      await persistence.persistBatch(
+        { ...stored.header, cwd: target },
+        storedLog.events ?? [],
+        false,
+        storedLog.inheritedEventCount ?? 0,
+      )
+      const newPath = await persistence.resolveCurrentLog(stored.id)
+      if (!newPath || normalize(newPath) === normalize(stored.logPath)) {
+        skipped.push({ id: stored.id, reason: '重写后未找到新日志，保留旧文件' })
+        continue
+      }
+      const check = await persistence.readStoredLog(newPath, stored.id)
+      const checkHeader = check?.meta ?? check?.header
+      if (normalize(checkHeader?.cwd) !== normalize(target)) {
+        skipped.push({ id: stored.id, reason: '重写校验失败，保留旧文件' })
+        continue
+      }
+      try {
+        rmSync(stored.logPath, { force: true })
+      } catch {
+        /* harmless */
+      }
+      repaired.push(stored.id)
+
+      try {
+        const entity = registry?.list?.().find((entry) => normalize(entry.path) === normalize(target))
+        if (entity && !entity.record?.sessionIds?.includes(stored.id)) await entity.attachSession?.(stored.id)
+      } catch {
+        /* grouping is cosmetic */
+      }
+    } catch (error) {
+      skipped.push({ id: stored.id, reason: String(error?.message ?? error) })
     }
   }
 
@@ -648,6 +821,7 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true, juncti
     if (fileRecord && typeof fileRecord.path === 'string' && existsSync(fileRecord.path)) {
       if (normalize(fileRecord.path) !== normalize(path)) {
         const live = await repointLive(ctx, id, fileRecord.path)
+        recordRename(path, fileRecord.path)
         const linked = junction ? ensureOldPathJunction(path, fileRecord.path) : false
         repaired.push({ id, title: entry.title ?? '', from: path, to: fileRecord.path, live, junction: linked })
       }
@@ -663,6 +837,7 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true, juncti
 
     const liveId = findLiveWorkspaceId(ctx, path) ?? id
     const live = await repointLive(ctx, liveId, found)
+    recordRename(path, found)
     const linked = junction ? ensureOldPathJunction(path, found) : false
 
     records[found] = uuid
