@@ -23,7 +23,7 @@ import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
-import { zstdDecompressSync } from 'node:zlib'
+import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 
 export const name = 'workspace-identity'
 export const inject = ['workingDirectory', 'agents', 'workspaceRegistry']
@@ -575,18 +575,132 @@ export async function reconcileSessionHeaders(ctx) {
   }
 }
 
-async function reconcileSessionHeadersInner(ctx, get) {
+function scanZstdFrames(buffer) {
+  const magic = 4247762216
+  const frames = []
+  let offset = 0
+  while (offset < buffer.length) {
+    const start = offset
+    if (buffer.length - offset < 5) throw new Error('torn frame header')
+    if (buffer.readUInt32LE(offset) !== magic) throw new Error('bad zstd magic')
+    offset += 4
+    const descriptor = buffer[offset++]
+    const fcsFlag = descriptor >>> 6
+    const singleSegment = (descriptor & 0x20) !== 0
+    const checksum = (descriptor & 0x04) !== 0
+    const dictFlag = descriptor & 0x03
+    if (!singleSegment) offset += 1
+    offset += [0, 1, 2, 4][dictFlag]
+    offset += [singleSegment ? 1 : 0, 2, 4, 8][fcsFlag]
+    for (;;) {
+      if (buffer.length - offset < 3) throw new Error('torn block header')
+      const blockHeader = buffer.readUIntLE(offset, 3)
+      offset += 3
+      const last = (blockHeader & 1) !== 0
+      const type = (blockHeader >>> 1) & 3
+      const size = blockHeader >>> 3
+      if (type === 3) throw new Error('corrupt zstd log')
+      offset += type === 1 ? 1 : size
+      if (offset > buffer.length) throw new Error('torn block payload')
+      if (last) break
+    }
+    if (checksum) offset += 4
+    if (offset > buffer.length) throw new Error('torn checksum')
+    frames.push([start, offset])
+  }
+  return frames
+}
+
+/** Rewrite frame 0 (the header line) and keep every following frame byte-identical. */
+export function rewriteHeaderCwd(buffer, nextCwd) {
+  const frames = scanZstdFrames(buffer)
+  if (!frames.length) throw new Error('empty session artifact')
+  const [s, e] = frames[0]
+  const text = zstdDecompressSync(buffer.subarray(s, e)).toString('utf8')
+  if (!text.endsWith('\n') || text.indexOf('\n') !== text.length - 1) throw new Error('frame 0 is not one header line')
+  const header = JSON.parse(text)
+  header.cwd = nextCwd
+  const frame = zstdCompressSync(Buffer.from(JSON.stringify(header) + '\n', 'utf8'), {
+    params: { [constants.ZSTD_c_checksumFlag]: 1 },
+  })
+  return Buffer.concat([frame, buffer.subarray(frames[0][1])])
+}
+
+/** Directory name the store uses for a workspace path (e.g. --D-dsh-token-gate--). */
+export function projectKey(cwd) {
+  const absolute = resolve(cwd)
+  const drive = absolute.slice(0, 1).toUpperCase()
+  const rest = absolute.slice(3)
+  const segments = rest
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map((segment) => {
+      let out = ''
+      for (const ch of segment) {
+        out += /[A-Za-z0-9._-]/.test(ch) ? ch : '~' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')
+      }
+      return out
+    })
+  return '--' + drive + '-' + segments.join('-') + '--'
+}
+
+/**
+ * Move one stored session log into the directory for nextCwd with a rewritten header.
+ * Backup first, verify by re-reading the new file, only then delete the original.
+ */
+export function migrateSessionLog(logPath, sessionId, nextCwd) {
+  let buffer
+  try {
+    buffer = readFileSync(logPath)
+  } catch (error) {
+    return { ok: false, reason: '读取失败：' + error.message }
+  }
+  let rewritten
+  try {
+    rewritten = rewriteHeaderCwd(buffer, nextCwd)
+  } catch (error) {
+    return { ok: false, reason: '重写失败：' + error.message }
+  }
+  try {
+    copyFileSync(logPath, logPath + '.before-repair.bak')
+  } catch {
+    return { ok: false, reason: '备份失败，已跳过' }
+  }
+
+  const targetDir = join(dshHome(), 'sessions', projectKey(nextCwd), sessionId)
+  const fileName = logPath.slice(Math.max(logPath.lastIndexOf('\\'), logPath.lastIndexOf('/')) + 1)
+  const targetPath = join(targetDir, fileName)
+  try {
+    mkdirSync(targetDir, { recursive: true })
+    writeFileSync(targetPath, rewritten)
+  } catch (error) {
+    return { ok: false, reason: '写入新日志失败：' + error.message }
+  }
+
+  const check = readStoredHeader(targetPath)
+  if (!check || normalize(check.cwd) !== normalize(nextCwd)) {
+    return { ok: false, reason: '回读校验失败，保留旧文件' }
+  }
+  try {
+    rmSync(logPath, { force: true })
+  } catch {
+    /* leaving the old file is harmless */
+  }
+  return { ok: true, path: targetPath }
+}
+
+export async function reconcileSessionHeadersInner(ctx, get) {
   const persistence = get('sessionPersistence')
   const registry = get('workspaceRegistry')
   const repaired = []
   const skipped = []
 
-  if (!persistence?.resolveCurrentLog || !persistence.readStoredLog || !persistence.persistBatch) {
+  if (!persistence?.readStoredLog) {
     return { repaired, skipped: [{ id: '*', reason: '会话持久化服务不可用' }] }
   }
 
-  // Never rewrite a session that is open right now: the host holds its append handle and
-  // a second writer would split the log. Startup is safe because no agent exists yet.
+  // Never touch a session that is open right now: the host holds its append handle and a
+  // second writer would split the log. Startup is safe because no agent exists yet.
   const liveIds = new Set()
   try {
     for (const agent of get('agents')?.list?.() ?? []) {
@@ -594,13 +708,13 @@ async function reconcileSessionHeadersInner(ctx, get) {
       if (id) liveIds.add(id)
     }
   } catch {
-    /* no agent service: nothing is live */
+    /* no agent service */
   }
 
   const workspaces = []
   try {
     for (const entity of registry?.list?.() ?? []) {
-      workspaces.push({ id: entity.id, path: entity.path, sessionIds: entity.record?.sessionIds ?? entity.sessionIds ?? [] })
+      workspaces.push({ path: entity.path, sessionIds: entity.record?.sessionIds ?? [] })
     }
   } catch {
     /* fall through to the file */
@@ -608,145 +722,85 @@ async function reconcileSessionHeadersInner(ctx, get) {
   if (!workspaces.length) {
     try {
       const state = JSON.parse(readFileSync(registryFile(), 'utf8'))
-      for (const [id, record] of Object.entries(state?.tables?.workspaces ?? {})) {
-        workspaces.push({ id, path: record?.path, sessionIds: record?.sessionIds ?? [] })
+      for (const record of Object.values(state?.tables?.workspaces ?? {})) {
+        workspaces.push({ path: record?.path, sessionIds: record?.sessionIds ?? [] })
       }
     } catch {
-      return { repaired, skipped }
+      /* ignore */
     }
   }
 
+  const attachTo = async (targetPath, sessionId) => {
+    try {
+      const entity = registry?.list?.().find((entry) => normalize(entry.path) === normalize(targetPath))
+      if (entity && !entity.record?.sessionIds?.includes(sessionId)) await entity.attachSession?.(sessionId)
+    } catch {
+      /* grouping is cosmetic */
+    }
+  }
+
+  // Pass 1 — sessions the registry still lists but whose header names a dead folder.
   for (const workspace of workspaces) {
     if (!workspace.path || !existsSync(workspace.path)) continue
     for (const sessionId of workspace.sessionIds) {
       if (liveIds.has(sessionId)) continue
       try {
-        if (persistence.hasPendingSession?.(sessionId)) {
-          skipped.push({ id: sessionId, reason: '会话有未落盘的写入' })
-          continue
-        }
         const logPath = await persistence.resolveCurrentLog(sessionId)
         if (!logPath || !existsSync(logPath)) continue
-
-        const stored = await persistence.readStoredLog(logPath, sessionId)
-        const header = stored?.meta ?? stored?.header
+        const header = readStoredHeader(logPath)
         if (!header || typeof header.cwd !== 'string') continue
         if (normalize(header.cwd) === normalize(workspace.path)) continue
-        // Only touch headers whose recorded folder is really gone: a still-valid old
-        // path means the session legitimately lives elsewhere.
         if (existsSync(header.cwd)) continue
 
-        // Back up the artifact before anything else can go wrong.
-        try {
-          copyFileSync(logPath, `${logPath}.before-repair.bak`)
-        } catch {
-          skipped.push({ id: sessionId, reason: '备份失败，已跳过' })
+        const result = migrateSessionLog(logPath, sessionId, workspace.path)
+        if (!result.ok) {
+          skipped.push({ id: sessionId, reason: result.reason })
           continue
-        }
-
-        await persistence.persistBatch(
-          { ...header, cwd: workspace.path },
-          stored.events ?? [],
-          false,
-          stored.inheritedEventCount ?? 0,
-        )
-
-        // Verify before deleting the old artifact.
-        const newPath = await persistence.resolveCurrentLog(sessionId)
-        if (!newPath || normalize(newPath) === normalize(logPath)) {
-          skipped.push({ id: sessionId, reason: '重写后未找到新日志，保留旧文件' })
-          continue
-        }
-        const check = await persistence.readStoredLog(newPath, sessionId)
-        const checkHeader = check?.meta ?? check?.header
-        if (normalize(checkHeader?.cwd) !== normalize(workspace.path)) {
-          skipped.push({ id: sessionId, reason: '重写校验失败，保留旧文件' })
-          continue
-        }
-
-        try {
-          rmSync(logPath, { force: true })
-        } catch {
-          /* leaving the old artifact is harmless; never fail the repair for it */
         }
         repaired.push(sessionId)
-
-        // The header now matches, so the host can validate and adopt the session again
-        // (this is what the "会话修复" step in the sidebar does manually).
-        try {
-          const entity = registry?.list?.().find((entry) => normalize(entry.path) === normalize(workspace.path))
-          if (entity && !entity.record?.sessionIds?.includes(sessionId)) await entity.attachSession?.(sessionId)
-        } catch {
-          /* grouping is cosmetic; a failed attach never undoes the header repair */
-        }
+        await attachTo(workspace.path, sessionId)
       } catch (error) {
         skipped.push({ id: sessionId, reason: String(error?.message ?? error) })
       }
     }
   }
 
-  // Second pass — sessions that already dropped out of every workspace record: a rename
-  // empties `sessionIds`, so the loop above never sees them. Walk the stored session logs
-  // instead and map the dead header cwd through the recorded renames.
+  // Pass 2 — sessions that already dropped out of every workspace record: a rename empties
+  // sessionIds, so walk the log store and map the dead header cwd through the rename map.
   const renames = readRenames()
   const done = new Set(repaired)
   for (const stored of scanStoredSessions()) {
     if (done.has(stored.id) || liveIds.has(stored.id)) continue
     const headerCwd = stored.header?.cwd
     if (typeof headerCwd !== 'string' || existsSync(headerCwd)) continue
-
     const target =
       renames[headerCwd] ??
       Object.entries(renames).find(([old]) => normalize(old) === normalize(headerCwd))?.[1]
     if (!target || !existsSync(target)) {
-      skipped.push({ id: stored.id, reason: '旧路径已消失且没有改名记录，无法判断新位置' })
+      skipped.push({ id: stored.id, reason: '旧路径已消失且没有改名记录' })
       continue
     }
-
-    try {
-      const storedLog = await persistence.readStoredLog(stored.logPath, stored.id)
-      try {
-        copyFileSync(stored.logPath, `${stored.logPath}.before-repair.bak`)
-      } catch {
-        skipped.push({ id: stored.id, reason: '备份失败，已跳过' })
-        continue
-      }
-      await persistence.persistBatch(
-        { ...stored.header, cwd: target },
-        storedLog.events ?? [],
-        false,
-        storedLog.inheritedEventCount ?? 0,
-      )
-      const newPath = await persistence.resolveCurrentLog(stored.id)
-      if (!newPath || normalize(newPath) === normalize(stored.logPath)) {
-        skipped.push({ id: stored.id, reason: '重写后未找到新日志，保留旧文件' })
-        continue
-      }
-      const check = await persistence.readStoredLog(newPath, stored.id)
-      const checkHeader = check?.meta ?? check?.header
-      if (normalize(checkHeader?.cwd) !== normalize(target)) {
-        skipped.push({ id: stored.id, reason: '重写校验失败，保留旧文件' })
-        continue
-      }
-      try {
-        rmSync(stored.logPath, { force: true })
-      } catch {
-        /* harmless */
-      }
-      repaired.push(stored.id)
-
-      try {
-        const entity = registry?.list?.().find((entry) => normalize(entry.path) === normalize(target))
-        if (entity && !entity.record?.sessionIds?.includes(stored.id)) await entity.attachSession?.(stored.id)
-      } catch {
-        /* grouping is cosmetic */
-      }
-    } catch (error) {
-      skipped.push({ id: stored.id, reason: String(error?.message ?? error) })
+    const result = migrateSessionLog(stored.logPath, stored.id, target)
+    if (!result.ok) {
+      skipped.push({ id: stored.id, reason: result.reason })
+      continue
     }
+    repaired.push(stored.id)
+    await attachTo(target, stored.id)
   }
 
   return { repaired, skipped }
+}
+
+/** Persist the last reconciliation attempt so a restart can be diagnosed. */
+function reportReconcile(result) {
+  try {
+    const path = join(dshHome(), 'workspace-identity', 'reconcile-report.json')
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify({ at: new Date().toISOString(), ...result }, null, 2), 'utf8')
+  } catch {
+    /* best effort */
+  }
 }
 
 /**
@@ -1040,6 +1094,7 @@ export function apply(ctx, config = {}) {
     // Rewrite stale session headers while nothing is writing (startup only).
     if (repairHeaders) {
       void reconcileSessionHeaders(ctx).then(({ repaired, skipped }) => {
+        reportReconcile({ repaired, skipped })
         if (repaired.length) {
           ctx.logger?.info?.(`workspace-identity: 已修正 ${repaired.length} 个会话头的 cwd（沙箱根随之更新）`)
         }

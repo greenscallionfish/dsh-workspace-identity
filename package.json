@@ -1,6 +1,6 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "工作区改名自愈：注册表在线更新 + 会话自动重新归属 + 启动时改写会话头",
   "type": "module",
   "main": "index.js",
@@ -31,8 +31,8 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "node test/run.mjs && node test/edge.mjs && node test/crash.mjs && node test/dryrun.mjs",
-    "check": "node tools/check.mjs && node test/run.mjs && node test/edge.mjs && node test/crash.mjs && node test/dryrun.mjs"
+    "test": "node test/run.mjs && node test/edge.mjs && node test/crash.mjs && node test/migrate.mjs && node test/dryrun.mjs",
+    "check": "node tools/check.mjs && node test/run.mjs && node test/edge.mjs && node test/crash.mjs && node test/migrate.mjs && node test/dryrun.mjs"
   },
   "repository": {
     "type": "git",
