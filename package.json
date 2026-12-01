@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "0.3.0",
-  "description": "工作区被外部改名后自动修复会话 cwd 与工作区注册表，使沙箱在重启后跟随新路径",
+  "version": "0.4.0",
+  "description": "工作区被外部改名后自动修复：注册表级自愈（无需活动会话）+ 会话 cwd + 身份标记",
   "type": "module",
   "main": "index.js",
   "exports": {

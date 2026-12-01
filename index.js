@@ -235,6 +235,81 @@ export async function heal(ctx, agent, { depth = 2, repoint = true } = {}) {
   return { from: cwd, to: found, registry }
 }
 
+/**
+ * Repair the workspace registry itself — no live session required.
+ *
+ * This is the case that polling live agents cannot cover: the folder is renamed while
+ * nothing is open, so no agent ever observes the missing path. Here we walk every
+ * registered workspace, give it an identity marker, and repoint the ones whose path
+ * vanished to the sibling that carries the same UUID.
+ *
+ * @returns {Array<{id: string, title: string, from: string, to: string}>}
+ */
+export function sweepRegistry({ depth = 2, mark = true } = {}) {
+  const file = registryFile()
+  let state
+  try {
+    state = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return []
+  }
+
+  const workspaces = state?.tables?.workspaces
+  if (!workspaces || typeof workspaces !== 'object') return []
+
+  const records = readRecords()
+  const repaired = []
+  let recordsChanged = false
+
+  for (const [id, record] of Object.entries(workspaces)) {
+    if (!record || typeof record.path !== 'string') continue
+    const path = record.path
+
+    if (existsSync(path)) {
+      // Mark it now so a future rename is identifiable even with no session open.
+      if (mark && !existsSync(join(path, MARKER))) {
+        try {
+          const uuid = ensureMarker(path)
+          if (records[path] !== uuid) {
+            records[path] = uuid
+            recordsChanged = true
+          }
+        } catch {
+          /* read-only workspace */
+        }
+      }
+      continue
+    }
+
+    const uuid = records[path]
+    if (!uuid) continue // cannot identify safely without an identity
+
+    const found = findRenamed(path, uuid, depth)
+    if (!found) continue
+
+    record.path = found
+    record.updatedAt = new Date().toISOString()
+    records[found] = uuid
+    recordsChanged = true
+    repaired.push({ id, title: record.title ?? '', from: path, to: found })
+  }
+
+  if (recordsChanged) writeRecords(records)
+
+  if (repaired.length) {
+    try {
+      copyFileSync(file, `${file}.bak`)
+      const temp = `${file}.${process.pid}.tmp`
+      writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+      renameSync(temp, file)
+    } catch {
+      return []
+    }
+  }
+
+  return repaired
+}
+
 /** One polling pass over every live agent. */
 export async function sweep(ctx, { depth = 2, repoint = true } = {}) {
   let agents = []
@@ -280,6 +355,16 @@ export function apply(ctx, config = {}) {
       /* ignore */
     }
 
+    // Repair the registry before anything else needs it (covers renames made while
+    // nothing was open — the case live-agent polling cannot see).
+    try {
+      for (const item of sweepRegistry({ depth, mark: config.markAllWorkspaces !== false })) {
+        ctx.logger?.info?.(`workspace-identity: 工作区已改名 ${item.from} → ${item.to}（已更新注册表）`)
+      }
+    } catch {
+      /* registry repair is best effort */
+    }
+
     let running = false
     const tick = async () => {
       if (running) return
@@ -317,4 +402,18 @@ export function apply(ctx, config = {}) {
     void tick()
     return () => clearInterval(timer)
   }, 'workspace-identity.poll()')
+
+  // Earliest possible moment for a session: heal before its first turn reaches the
+  // directory guard. `agent/created` fires before any step of the new agent.
+  ctx.on('agent/created', async (payload) => {
+    const agent = payload?.agent ?? payload
+    try {
+      const result = await heal(ctx, agent, { depth, repoint })
+      if (result) {
+        ctx.logger?.info?.(`workspace-identity: 工作区已改名 ${result.from} → ${result.to}（会话创建时修复）`)
+      }
+    } catch {
+      /* never throw into the host loop */
+    }
+  })
 }

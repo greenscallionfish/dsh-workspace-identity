@@ -17,7 +17,7 @@ const root = join(tmpdir(), `dsh-wi-edge-${process.pid}`)
 const home = join(root, 'home')
 process.env.DSH_HOME = home
 
-const { heal, sweep, findRenamed, ensureMarker, repointRegistry, pruneRecords } = await import('../index.js')
+const { heal, sweep, findRenamed, ensureMarker, repointRegistry, pruneRecords, sweepRegistry } = await import('../index.js')
 
 const results = []
 const check = (label, ok, detail = '') => results.push({ label, ok, detail: ok ? '' : String(detail) })
@@ -190,6 +190,47 @@ const perfOut = await sweep(perfCtx)
 const elapsed = Date.now() - t0
 check('50 个会话的 sweep < 500ms', elapsed < 500, `${elapsed}ms`)
 check('无失效目录时不做修复', perfOut.length === 0)
+
+// ---------- 14. 注册表级自愈（无活动会话也能修） ----------
+reset()
+const regOld = join(root, 'reg-old')
+const regNew = join(root, 'reg-new')
+mkdirSync(regNew, { recursive: true })
+// 新目录带标记；旧路径已不存在；记录里登记了旧路径的 UUID
+const regUuid = ensureMarker(regNew)
+mkdirSync(join(home, 'workspace-identity'), { recursive: true })
+writeFileSync(recordsPath, JSON.stringify({ [regOld]: regUuid }, null, 2))
+writeRegistry({ W: record(regOld, ['session-x'], 'W') })
+
+const regRepaired = sweepRegistry({ depth: 2 })
+check('无活动会话也能修复注册表', regRepaired.length === 1, JSON.stringify(regRepaired))
+check('注册表指向新目录', readState().tables.workspaces.W.path === regNew, readState().tables.workspaces.W.path)
+check('返回了修复详情', regRepaired[0]?.from === regOld && regRepaired[0]?.to === regNew)
+check('生成了备份', existsSync(`${registryPath}.bak`))
+
+// 没有 UUID 记录时不动（无法安全识别）
+reset()
+mkdirSync(join(root, 'unknown-new'), { recursive: true })
+ensureMarker(join(root, 'unknown-new'))
+writeRegistry({ W: record(join(root, 'unknown-old'), [], 'W') })
+const skip = sweepRegistry({ depth: 2 })
+check('无身份记录时不猜测', skip.length === 0)
+
+// 路径存在时补标记（mark=true）
+reset()
+const healthy = join(root, 'healthy')
+mkdirSync(healthy, { recursive: true })
+writeRegistry({ W: record(healthy, [], 'W') })
+sweepRegistry({ depth: 2, mark: true })
+check('为正常工作的区补写身份标记', existsSync(join(healthy, '.dsh-workspace-id')))
+
+// mark=false 时不写标记
+reset()
+const healthy2 = join(root, 'healthy2')
+mkdirSync(healthy2, { recursive: true })
+writeRegistry({ W: record(healthy2, [], 'W') })
+sweepRegistry({ depth: 2, mark: false })
+check('mark:false 时不写标记', !existsSync(join(healthy2, '.dsh-workspace-id')))
 
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)
