@@ -18,7 +18,7 @@
  * It does NOT rewrite session log headers — that is `dsh-workspace-mover`'s job.
  */
 
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -246,7 +246,7 @@ export function repointRegistry(oldPath, newPath, sessionId = null) {
  * Repair one agent's working directory.
  * @returns {Promise<{from: string, to: string, registry: boolean} | null>}
  */
-export async function heal(ctx, agent, { depth = 2, repoint = true, junction = true } = {}) {
+export async function heal(ctx, agent, { depth = 2, repoint = true, junction = false } = {}) {
   const session = agent?.session
   if (!session) return null
 
@@ -446,6 +446,110 @@ export function ensureOldPathJunction(oldPath, newPath) {
 }
 
 /**
+ * Rewrite session log headers so they point at the workspace's current path.
+ *
+ * The sandbox root comes from `session.header.cwd`, so as long as a header still names
+ * the old folder, the session's file tools keep resolving a dead path. Rewriting a live
+ * session's log is unsafe (the host holds the append handle), so this runs only at
+ * startup — before any session is opened — using the persistence service's own
+ * materialization path (temp write + fsync + publish), and only when the old path is
+ * really gone.
+ *
+ * @returns {Promise<{repaired: string[], skipped: Array<{id: string, reason: string}>}>}
+ */
+export async function reconcileSessionHeaders(ctx) {
+  const get = (name) => ctx?.[name] ?? (typeof ctx?.get === 'function' ? ctx.get(name) : undefined)
+  const persistence = get('sessionPersistence')
+  const registry = get('workspaceRegistry')
+  const repaired = []
+  const skipped = []
+
+  if (!persistence?.resolveCurrentLog || !persistence.readStoredLog || !persistence.persistBatch) {
+    return { repaired, skipped: [{ id: '*', reason: '会话持久化服务不可用' }] }
+  }
+
+  const workspaces = []
+  try {
+    for (const entity of registry?.list?.() ?? []) {
+      workspaces.push({ id: entity.id, path: entity.path, sessionIds: entity.record?.sessionIds ?? entity.sessionIds ?? [] })
+    }
+  } catch {
+    /* fall through to the file */
+  }
+  if (!workspaces.length) {
+    try {
+      const state = JSON.parse(readFileSync(registryFile(), 'utf8'))
+      for (const [id, record] of Object.entries(state?.tables?.workspaces ?? {})) {
+        workspaces.push({ id, path: record?.path, sessionIds: record?.sessionIds ?? [] })
+      }
+    } catch {
+      return { repaired, skipped }
+    }
+  }
+
+  for (const workspace of workspaces) {
+    if (!workspace.path || !existsSync(workspace.path)) continue
+    for (const sessionId of workspace.sessionIds) {
+      try {
+        if (persistence.hasPendingSession?.(sessionId)) {
+          skipped.push({ id: sessionId, reason: '会话有未落盘的写入' })
+          continue
+        }
+        const logPath = await persistence.resolveCurrentLog(sessionId)
+        if (!logPath || !existsSync(logPath)) continue
+
+        const stored = await persistence.readStoredLog(logPath, sessionId)
+        const header = stored?.meta ?? stored?.header
+        if (!header || typeof header.cwd !== 'string') continue
+        if (normalize(header.cwd) === normalize(workspace.path)) continue
+        // Only touch headers whose recorded folder is really gone: a still-valid old
+        // path means the session legitimately lives elsewhere.
+        if (existsSync(header.cwd)) continue
+
+        // Back up the artifact before anything else can go wrong.
+        try {
+          copyFileSync(logPath, `${logPath}.before-repair.bak`)
+        } catch {
+          skipped.push({ id: sessionId, reason: '备份失败，已跳过' })
+          continue
+        }
+
+        await persistence.persistBatch(
+          { ...header, cwd: workspace.path },
+          stored.events ?? [],
+          false,
+          stored.inheritedEventCount ?? 0,
+        )
+
+        // Verify before deleting the old artifact.
+        const newPath = await persistence.resolveCurrentLog(sessionId)
+        if (!newPath || normalize(newPath) === normalize(logPath)) {
+          skipped.push({ id: sessionId, reason: '重写后未找到新日志，保留旧文件' })
+          continue
+        }
+        const check = await persistence.readStoredLog(newPath, sessionId)
+        const checkHeader = check?.meta ?? check?.header
+        if (normalize(checkHeader?.cwd) !== normalize(workspace.path)) {
+          skipped.push({ id: sessionId, reason: '重写校验失败，保留旧文件' })
+          continue
+        }
+
+        try {
+          rmSync(logPath, { force: true })
+        } catch {
+          /* leaving the old artifact is harmless; never fail the repair for it */
+        }
+        repaired.push(sessionId)
+      } catch (error) {
+        skipped.push({ id: sessionId, reason: String(error?.message ?? error) })
+      }
+    }
+  }
+
+  return { repaired, skipped }
+}
+
+/**
  * Repair the workspace registry itself — no live session required.
  *
  * Prefers the live registry write (`entity.mutate`) so the sidebar and sandbox follow
@@ -454,7 +558,7 @@ export function ensureOldPathJunction(oldPath, newPath) {
  *
  * @returns {Promise<Array<{id: string, title: string, from: string, to: string, live: boolean}>>}
  */
-export async function sweepRegistry(ctx = null, { depth = 2, mark = true, junction = true } = {}) {
+export async function sweepRegistry(ctx = null, { depth = 2, mark = true, junction = false } = {}) {
   const file = registryFile()
   let state
   try {
@@ -565,7 +669,7 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true, juncti
 }
 
 /** One polling pass over every live agent. */
-export async function sweep(ctx, { depth = 2, repoint = true, junction = true } = {}) {
+export async function sweep(ctx, { depth = 2, repoint = true, junction = false } = {}) {
   let agents = []
   try {
     agents = ctx.agents?.list?.() ?? []
@@ -588,7 +692,10 @@ export async function sweep(ctx, { depth = 2, repoint = true, junction = true } 
 export function apply(ctx, config = {}) {
   const depth = Number(config.searchDepth ?? 2)
   const repoint = config.repointRegistry !== false
-  const junction = config.createJunction !== false
+  // Junction keeps the OLD path alive, which is a dual-path world. Off by default:
+  // the accepted design is "old path dies, headers get rewritten at next start".
+  const junction = config.createJunction === true
+  const repairHeaders = config.repairSessionHeaders !== false
   const intervalMs = Math.max(500, Number(config.pollIntervalMs ?? 2000))
   const warned = new Set()
   const warnOnce = (message) => {
@@ -651,6 +758,20 @@ export function apply(ctx, config = {}) {
       }
     }
     void repairRegistry()
+
+    // Rewrite stale session headers while nothing is writing (startup only).
+    if (repairHeaders) {
+      void reconcileSessionHeaders(ctx).then(({ repaired, skipped }) => {
+        if (repaired.length) {
+          ctx.logger?.info?.(`workspace-identity: 已修正 ${repaired.length} 个会话头的 cwd（沙箱根随之更新）`)
+        }
+        for (const item of skipped) {
+          if (item.id !== '*' && /失败|不可用/.test(item.reason)) {
+            ctx.logger?.warn?.(`workspace-identity: 会话头未修正 ${item.id}：${item.reason}`)
+          }
+        }
+      })
+    }
     checkLinks()
 
     let running = false

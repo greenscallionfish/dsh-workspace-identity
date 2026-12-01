@@ -372,7 +372,7 @@ const jctx = {
   workingDirectory: { get: () => jOld, set: () => {} },
   agents: { list: () => [] },
 }
-const jResult = await sweepRegistry(jctx, { depth: 2 })
+const jResult = await sweepRegistry(jctx, { depth: 2, junction: true })
 if (process.platform === 'win32') {
   check('改名后在旧路径建立了联接', existsSync(jOld), 'exists=' + existsSync(jOld))
   check('通过旧路径仍能读到文件', (() => {
@@ -382,6 +382,19 @@ if (process.platform === 'win32') {
 } else {
   check('非 Windows 不建联接（跳过）', jResult[0]?.junction === false, String(jResult[0]?.junction))
 }
+
+// 默认不建联接：旧路径保持失效（符合"单一路径"的设计）
+reset()
+const njOld = join(root, 'nj-old')
+const njNew = join(root, 'nj-new')
+mkdirSync(njOld, { recursive: true })
+const njId = ensureMarker(njOld)
+mkdirSync(join(home, 'workspace-identity'), { recursive: true })
+writeFileSync(recordsPath, JSON.stringify({ [njOld]: njId }, null, 2))
+writeRegistry({ W: record(njOld, [], 'W') })
+renameSync(njOld, njNew)
+await sweepRegistry(null, { depth: 2 })
+check('默认不建联接（旧路径保持失效）', !existsSync(njOld))
 
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)
