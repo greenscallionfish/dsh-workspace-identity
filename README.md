@@ -1,69 +1,106 @@
 # dsh-workspace-identity
 
-> 工作区文件夹被**外部改名**后，让 DSH 会话继续可用，并尽量把系统里的路径记录一起修正。
+[![version](https://img.shields.io/badge/version-0.9.1-blue.svg)](https://github.com/greenscallionfish/dsh-workspace-identity/releases)
+[![license](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+[![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
+[![tests](https://img.shields.io/badge/tests-104%20passing-brightgreen.svg)]()
 
-## 它修什么（两处）
+> 在资源管理器里改掉工作区文件夹的名字之后，DSH 还能继续正常工作。
+> 注册表在线更新，会话自动跟随、自动归类 —— 你只需要在改完后重启一次。
 
-DSH 把会话绑到工作区时，路径存在 **三处独立记录**里：
+---
 
-| 记录 | 谁在用 | 本插件是否修 |
-|---|---|---|
-| 会话运行时 cwd（projection） | 模型读写文件 | ✅ **立即修**，这一轮继续可用 |
-| `workspace.json` → `workspaces[].path` | **文件沙箱、侧边栏** | ✅ 自动改写，**DSH 重启后生效** |
-| 会话日志头 `cwd` | 持久化归属、mover 体检 | ❌ 不动（留给 `dsh-workspace-mover`） |
+## 目录
 
-所以：**改名后不用手动，会话立刻能用；沙箱要等下次重启**（因为运行时沙箱根目录不会热更新）。
+- [为什么需要它](#为什么需要它)
+- [行为总览](#行为总览)
+- [安装](#安装)
+- [工作原理](#工作原理)
+- [配置](#配置)
+- [与其它插件的分工](#与其它插件的分工)
+- [已知边界](#已知边界)
+- [常见问题](#常见问题)
+- [质量保证](#质量保证)
+- [版本](#版本)
+- [License](#license)
 
-## 为什么改名会让插件"包不可用"
+---
 
-`dsh plugin add link:<路径>` 是**路径依赖**的安装方式：profile 里只记下那个绝对路径。
-如果插件目录落在某个工作区里，**工作区一改名，插件的包路径就失效**，DSH 显示「异常 / 包不可用」，
-此时再怎么启用都没用。
+## 为什么需要它
 
-**根治办法只有一个：把插件装在工作区之外。**
+DSH 把一个会话绑定到工作区时，路径被记录在 **四个互相独立的地方**：
 
-| 做法 | 是否受工作区改名影响 |
-|---|---|
-| `github:` / npm 安装（副本） | ❌ 不受影响 |
-| `link:` 到固定目录（如 `D:/dsh-plugins/...`） | ❌ 不受影响 |
-| `link:` 到工作区内的目录 | ⚠️ **改名必挂** |
+| 记录位置 | 谁在读它 | 文件夹改名后的后果 |
+| --- | --- | --- |
+| 会话运行时目录（projection） | 模型读写文件时的当前目录 | 首轮目录校验直接失败 |
+| `workspace.json` → `workspaces[].path` | 文件沙箱、侧边栏分组 | 工作区指向已不存在的目录 |
+| 会话日志头 `header.cwd` | 持久化归属、沙箱根目录 | 会话掉出工作区，显示「未分类」 |
+| profile 中的 `link:` 安装路径 | 插件加载 | 插件显示「异常 / 包不可用」 |
 
-本插件会在启动和轮询时做一次**链接体检**：凡是 `link:` 目标落在某个已注册工作区内的插件，
-都会记录一条警告（`auditLinks: false` 可关闭）。
+手工修这四处既不现实也容易出错；本插件把它们全部接管。
 
-## 它怎么做
+## 行为总览
 
-1. 启动时（以及每次轮询）**扫描 `workspace.json` 里的所有工作区**：
-   路径失效的，用该路径记录过的 UUID 在同级目录里找到改名后的文件夹 → **在线改写注册表**
-   （通过官方写通道 `entity.mutate`，内存与磁盘同时更新）。
-2. 会话运行期间每 2 秒轮询活动会话（`ctx.agents.list()`），cwd 失效就切到新路径。
-3. 会话创建的那一刻（`agent/created`）立即修复，抢在首轮目录校验之前。
-4. **在旧路径上建立目录联接（junction）指向新目录**——这是让**运行中的会话**也恢复的关键：
-   文件沙箱的根取自会话**日志头**的 `cwd`，该头在运行期间无法安全改写；
-   有了联接，沙箱解析旧路径时会跟随到新位置，`pwsh` 与写文件立刻恢复。
-5. 在每个已注册的工作区里写 `.dsh-workspace-id`（UUID），作为下次改名的依据
-   （可用 `markAllWorkspaces: false` 关闭）。
-6. 启动时清理指向已不存在目录的脏记录。
+| 时刻 | 动作 | 是否需要你操作 |
+| --- | --- | --- |
+| 改名后 ~2 秒 | 会话 cwd 切到新路径，注册表 `path` **在线改写** | 否 |
+| 改名后任意时刻 | 旧路径保持失效，**不创建链接、不留副本** | 否 |
+| 下一次启动 DSH | 改写会话日志头 → 校验 → 迁移日志目录 → 自动归类 | 否 |
+| 任何时候 | 检测 `link:` 装在工作区内的插件、工作区内的同名副本并告警 | 否 |
 
-## 实测（2026-11-30 / 12-01）
+**唯一需要你做的事：改名后重启一次。**
 
-| 场景 | 结果 |
-|---|---|
-| 副本目录改名 | ✅ 会话 cwd 自愈，无报错 |
-| **真实工作区改名** | ✅ cwd 自愈、无报错；沙箱在**重启后**跟随新路径 |
-| 不修的情况（0.2.x） | ❌ 沙箱/注册表仍指旧路径，需手动改 `workspace.json` + 重启 |
+原因只有一个：会话日志头只能在「没有写入方持有」时安全改写。宿主持有该会话的 append
+句柄，绕过这一点去写会让日志分叉、丢失历史 —— 这是代价不对等的赌博，本插件不做。
 
-## 边界
+## 安装
 
-- 会在工作区根目录写一个 `.dsh-workspace-id`（一行 UUID）。**它是本插件的身份标记，
-  删掉会在下次运行时重新生成**；建议把它加进你仓库的 `.gitignore`（本仓库已加）。
-- **不改写会话日志头**：`mover_list_sessions` 仍可能显示该会话路径失效；
-  需要彻底整理时用 [`dsh-workspace-mover`](https://github.com/PianoPrince/dsh-workspace-mover) 的搬家向导
-- 注册表写入是**尽力而为且安全优先**：先备份 `workspace.json.bak`，用临时文件原子替换；
-  如果文件在我们读取后被别人改过，会放弃写入而不是覆盖。宿主运行中若回写了该文件，
-  本次修改可能被覆盖，下次轮询会重试
-- 沙箱根目录**不会热更新**，必须重启 DSH
-- 改名后若在轮询间隔内立刻发消息，仍可能撞上校验（可调小 `pollIntervalMs`）
+```sh
+# 推荐：装成副本，完全不受工作区路径影响
+dsh plugin --profile desktop add github:greenscallionfish/dsh-workspace-identity
+```
+
+本地开发时从**固定目录**链接：
+
+```powershell
+dsh plugin --profile desktop add link:D:/dsh-plugins/dsh-workspace-identity
+```
+
+> **不要把插件仓库放进会被改名的工作区。** `link:` 记录的是绝对路径，工作区一旦改名，
+> 插件立刻显示「包不可用」。本插件会在启动时检测这种布局并记录警告。
+> 安装或升级后需要重启 DSH（插件运行在宿主侧，热重载只替换客户端 bundle）。
+
+## 工作原理
+
+```text
+文件夹改名
+   │
+   ├─ 2 秒轮询 ──► 会话 cwd 失效？
+   │                  └─ 用身份标记找回新目录 ──► workingDirectory.set()
+   │                                              └► entity.mutate({ path })
+   │                                                 （内存 + 磁盘同时更新）
+   │
+   └─ 下次启动 ──► 扫描 sessions/*/*/session.*.jsonl.zstd
+                     ├─ 读取首帧 header
+                     ├─ 旧 cwd 已消失？查 renames.json 得到新路径
+                     ├─ 只重压首帧（其余帧逐字节保留）
+                     ├─ 写入新项目目录 → 回读校验
+                     ├─ 删除旧日志（备份保留）
+                     └► entity.attachSession() 自动归类
+```
+
+三个关键实现细节：
+
+**身份标记**　每个已注册工作区根部写入 `.dsh-workspace-id`（一行 UUID）。
+改名后目录名变了，但 UUID 不变，据此可以确定「哪个新目录是原来那个」，
+而不依赖名字相似度。可用 `markAllWorkspaces: false` 关闭。
+
+**字节级日志迁移**　会话日志是 zstd 帧流，第一帧是一行 JSON header。
+迁移时只重新压缩首帧，其余帧原样拼接，因此 **事件历史零改动**。
+迁移前备份，迁移后回读校验，任何一步不符就回退并保留原文件。
+
+**活动会话守卫**　正在运行的会话绝不被改写。启动瞬间没有 agent 存在，
+因此启动修复天然安全；插件热重载时也会正确跳过。
 
 ## 配置
 
@@ -71,44 +108,95 @@ DSH 把会话绑到工作区时，路径存在 **三处独立记录**里：
 - id: workspace-identity
   name: 'dsh-workspace-identity'
   config:
-    searchDepth: 2            # 向上找几层（默认 2）
-    pollIntervalMs: 2000      # 轮询间隔（默认 2 秒，最小 500）
-    repointRegistry: true     # 是否同步改写 workspace.json（默认 true）
+    searchDepth: 2              # 向上搜索几层目录（默认 2）
+    pollIntervalMs: 2000        # 会话轮询间隔，最小 500（默认 2000）
+    repointRegistry: true       # 是否在线改写工作区注册表
+    markAllWorkspaces: true     # 是否给所有工作区写身份标记
+    repairSessionHeaders: true  # 启动时是否迁移会话日志头
+    auditLinks: true            # 是否检查 link 安装与影子副本
+    createJunction: false       # 是否在旧路径建联接（默认关闭，见下）
 ```
 
-## 安装
+`createJunction` 默认关闭：「旧路径仍然可用」本身就是一种路径歧义，
+与本插件追求单一路径的设计相冲突，因此不推荐开启。
 
-**推荐：装成副本，彻底不受路径影响**
+## 与其它插件的分工
 
-```sh
-dsh plugin --profile desktop add github:greenscallionfish/dsh-workspace-identity
-```
+| 方案 | 触发方式 | 覆盖面 |
+| --- | --- | --- |
+| [`dsh-workspace-mover`](https://github.com/PianoPrince/dsh-workspace-mover) | 手动点「搬家向导 / 会话修复」 | 完整：注册表 + 会话头 + 备份 + 回收站 |
+| [`@reed-io/dsh-workspace-move`](https://github.com/ame-code/dsh-workspace-move) | 从其侧栏对话框移动 | 完整 |
+| **本插件** | **全自动** | 运行时 cwd + 注册表 + 会话头迁移 + 自动归类 |
 
-**本地开发：从固定目录链接**
+三者可以共存：侧边栏菜单项与命名空间互不冲突。已有历史归位需求时，
+mover 的批量面板仍然是最快的路径。
+
+## 已知边界
+
+- **改名瞬间不重启**：运行中的会话其沙箱根仍指向旧路径。在 `workspace-write` 模式下
+  文件工具会失败（`danger-full-access` 不受影响）；重启后彻底干净。
+- **没有身份标记的目录**：无法安全识别，保持原样，不做猜测。
+  如果在安装本插件**之前**改的名，需要先让插件为它建立标记。
+- **跨盘符移动**：`C:` → `D:` 这类移动不满足「同级/邻层扫描」的前提，
+  需要借助 `dsh-workspace-mover`。
+- `.dsh-workspace-id` 会被写入工作区根部，建议加入项目 `.gitignore`。
+- 迁移会留下 `.before-repair.bak` 备份（与日志同尺寸），确认无误后可删除。
+
+## 常见问题
+
+<details>
+<summary><b>改名之后，当前对话还能继续吗？</b></summary>
+
+能。会话的工作目录会在 2 秒内切到新位置，模型可以继续读文件、继续对话。
+受影响的只有「沙箱根目录」这一项，它需要重启后才会指向新路径。
+</details>
+
+<details>
+<summary><b>为什么不能连沙箱根目录一起热更新？</b></summary>
+
+沙箱根取自会话日志里的 `header.cwd`，而这个 header 是**冻结对象**，
+且会话运行期间宿主持有该文件的写入句柄。安全改写的唯一时机是启动阶段 ——
+本插件正是这样做的。
+</details>
+
+<details>
+<summary><b>侧边栏显示「未分类」怎么恢复？</b></summary>
+
+重启一次即可，插件会自动调用官方 `attachSession()` 把会话挂回工作区，
+不需要手动点「会话修复」。若仍有异常，检查
+`~/.dsh/workspace-identity/reconcile-report.json` 里的 `skipped` 原因。
+</details>
+
+<details>
+<summary><b>插件突然显示「异常 / 包不可用」怎么办？</b></summary>
+
+几乎都是同一个原因：插件用 `link:` 装在了某个被改名的工作区里。
+把插件目录移到工作区之外后重新 `link:` 安装即可。本插件的链接体检会在启动时
+提前告警这类布局。
+</details>
+
+## 质量保证
 
 ```powershell
-dsh plugin --profile desktop add link:D:/dsh-plugins/dsh-workspace-identity
+npm run check      # 文档防乱码 + 全部测试
 ```
 
-> ⚠️ **不要把插件仓库放在会被改名/移动的工作区里**。`link:` 是路径依赖的，
-> 工作区一改名就会显示「包不可用」。本插件会在启动时检测到这种情况并记一条警告。
->
-> ⚠️ 装完或升级后需要重启 DSH（宿主侧代码，热重载只换客户端 bundle）。
+| 套件 | 断言数 | 覆盖 |
+| --- | --- | --- |
+| `test/run.mjs` | 25 | 标记写入、改名找回、注册表重定向、幂等、清理 |
+| `test/edge.mjs` | 56 | 边界与失败路径、链接体检、影子副本、会话重新归属 |
+| `test/crash.mjs` | 6 | 未注入服务不抛错（启动崩溃回归） |
+| `test/migrate.mjs` | 10 | 首帧改写、后续帧字节保留、备份、坏输入降级 |
+| `test/dryrun.mjs` | 7 | 真实 `workspace.json` 副本干跑 |
 
-## 自测
+真机验证（Windows 11 / DSH 0.2.2-rc.5）覆盖以下场景：会话使用途中改名、
+未开会话时改名、改名后重启、跨父目录移动、旧路径失效确认、插件包可用性。
 
-```
-node test/run.mjs     # 20 项：标记 / 改名找回 / 注册表重定向 / 稳定 / 不误认 / sweep / 清理
-```
+## 版本
 
-## 与已有方案的关系
+最新版本与完整更新记录见 [CHANGELOG.md](./CHANGELOG.md) 与
+[Releases](https://github.com/greenscallionfish/dsh-workspace-identity/releases)。
 
-| 方案 | 触发 | 覆盖范围 |
-|---|---|---|
-| [`dsh-workspace-mover`](https://github.com/PianoPrince/dsh-workspace-mover) | 手动点「搬家向导」/「会话修复」 | 完整（注册表 + 会话头 + 备份 + 回收站） |
-| [`@reed-io/dsh-workspace-move`](https://github.com/ame-code/dsh-workspace-move) | 从其侧栏对话框移动 | 完整 |
-| **本插件** | **全自动** | 运行时 cwd + 注册表；不碰会话头 |
+## License
 
-## 许可
-
-MIT
+[MIT](./LICENSE)
