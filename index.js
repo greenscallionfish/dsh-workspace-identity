@@ -128,6 +128,15 @@ export function findRenamed(oldPath, id, depth = 2) {
     cursor = next
   }
 
+  const match = (candidate) => {
+    try {
+      return readFileSync(join(candidate, MARKER), 'utf8').trim() === id
+    } catch {
+      return false
+    }
+  }
+
+  // 1) A sibling renamed in place — the common case.
   for (const root of roots) {
     let entries
     try {
@@ -139,13 +148,40 @@ export function findRenamed(oldPath, id, depth = 2) {
       if (!entry.isDirectory()) continue
       const candidate = join(root, entry.name)
       if (normalize(candidate) === normalize(oldPath)) continue
+      if (match(candidate)) return candidate
+    }
+  }
+
+  // 2) Moved into a neighbouring folder (e.g. D:\a\ws → D:\b\ws). One level deeper,
+  //    capped so a huge directory cannot stall the poller.
+  const MAX_CHILDREN = 300
+  for (const root of roots) {
+    let entries
+    try {
+      entries = readdirSync(root, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    let scanned = 0
+    for (const entry of entries) {
+      if (!entry.isDirectory() || scanned >= MAX_CHILDREN) continue
+      const branch = join(root, entry.name)
+      if (normalize(branch) === normalize(oldPath)) continue
+      scanned++
+      let inner
       try {
-        if (readFileSync(join(candidate, MARKER), 'utf8').trim() === id) return candidate
+        inner = readdirSync(branch, { withFileTypes: true })
       } catch {
-        /* not a marked workspace */
+        continue
+      }
+      for (const child of inner) {
+        if (!child.isDirectory()) continue
+        const candidate = join(branch, child.name)
+        if (match(candidate)) return candidate
       }
     }
   }
+
   return null
 }
 

@@ -341,6 +341,21 @@ const selfFindings = auditLinks(null)
 check('链接指向工作区本身时不算影子', !selfFindings.some((f) => f.shadow === true), JSON.stringify(selfFindings))
 check('但会报告装在工作区内', selfFindings.some((f) => f.plugin === 'plugin-y' && !f.shadow))
 
+// ---------- 17. 改名后又挪进别的文件夹 ----------
+reset()
+const moveOld = join(root, 'a', 'ws')
+mkdirSync(moveOld, { recursive: true })
+const moveId = ensureMarker(moveOld)
+const moveNew = join(root, 'b', 'ws-renamed')
+mkdirSync(join(root, 'b'), { recursive: true })
+renameSync(moveOld, moveNew)
+check('移动到别的父目录后仍能找到', findRenamed(moveOld, moveId, 2) === moveNew, String(findRenamed(moveOld, moveId, 2)))
+
+// 同名但无标记的目录不应被误认
+const decoy = join(root, 'b2', 'ws')
+mkdirSync(decoy, { recursive: true })
+check('无标记的同名目录不误认', findRenamed(moveOld, moveId, 2) === moveNew)
+
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)
 console.log(`\n${passed}/${results.length} 通过`)
