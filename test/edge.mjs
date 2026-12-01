@@ -17,7 +17,7 @@ const root = join(tmpdir(), `dsh-wi-edge-${process.pid}`)
 const home = join(root, 'home')
 process.env.DSH_HOME = home
 
-const { heal, sweep, findRenamed, ensureMarker, repointRegistry, pruneRecords, sweepRegistry, auditLinks } = await import('../index.js')
+const { heal, sweep, findRenamed, ensureMarker, repointRegistry, pruneRecords, sweepRegistry, auditLinks, classifySessions } = await import('../index.js')
 
 const results = []
 const check = (label, ok, detail = '') => results.push({ label, ok, detail: ok ? '' : String(detail) })
@@ -395,6 +395,43 @@ writeRegistry({ W: record(njOld, [], 'W') })
 renameSync(njOld, njNew)
 await sweepRegistry(null, { depth: 2 })
 check('默认不建联接（旧路径保持失效）', !existsSync(njOld))
+
+// ---------- 19. 会话重新归属（改名后侧边栏不再"未分类"） ----------
+reset()
+const clsPath = join(root, 'cls-ws')
+mkdirSync(clsPath, { recursive: true })
+let mutatedRecord = null
+const clsEntity = {
+  id: 'W',
+  path: clsPath,
+  record: { path: clsPath, sessionIds: [] },
+  async mutate(fn) {
+    mutatedRecord = fn({ path: clsPath, sessionIds: [] })
+  },
+}
+const clsCtx = {
+  get: (name) =>
+    ({
+      workspaceRegistry: { list: () => [clsEntity] },
+      agents: { list: () => [{ session: { id: 'sess-1' } }] },
+      workingDirectory: { get: () => clsPath },
+    })[name],
+}
+const attached = await classifySessions(clsCtx)
+check('把会话挂回对应工作区', attached.length === 1 && attached[0].sessionId === 'sess-1', JSON.stringify(attached))
+check('写入的 sessionIds 含该会话', Array.isArray(mutatedRecord?.sessionIds) && mutatedRecord.sessionIds.includes('sess-1'), JSON.stringify(mutatedRecord))
+
+// 已在列表里时不重复写入
+const clsEntity2 = { id: 'W', path: clsPath, record: { path: clsPath, sessionIds: ['sess-1'] }, mutate: async () => { throw new Error('不应写入') } }
+const clsCtx2 = {
+  get: (name) =>
+    ({
+      workspaceRegistry: { list: () => [clsEntity2] },
+      agents: { list: () => [{ session: { id: 'sess-1' } }] },
+      workingDirectory: { get: () => clsPath },
+    })[name],
+}
+check('已归属时不重复写入', (await classifySessions(clsCtx2)).length === 0)
 
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)

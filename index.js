@@ -707,6 +707,61 @@ export async function sweep(ctx, { depth = 2, repoint = true, junction = false }
   return repaired
 }
 
+/**
+ * Re-attach live sessions to the workspace whose path equals their current directory.
+ *
+ * A rename makes the host recompute workspace membership from the session's log header;
+ * while that header still names the old folder the session drops out of its workspace and
+ * the sidebar shows it as "未分类". Putting the id back into the record's `sessionIds`
+ * restores the grouping immediately, without restarting.
+ *
+ * @returns {Promise<Array<{workspace: string, sessionId: string}>>}
+ */
+export async function classifySessions(ctx) {
+  const get = (name) => {
+    try {
+      if (typeof ctx?.get === 'function') return ctx.get(name)
+    } catch {
+      /* inactive context */
+    }
+    return undefined
+  }
+
+  const attached = []
+  try {
+    const registry = get('workspaceRegistry')
+    const agents = get('agents')
+    const workingDirectory = get('workingDirectory')
+    if (!registry?.list || !agents?.list || !workingDirectory?.get) return attached
+
+    const list = registry.list()
+    for (const agent of agents.list() ?? []) {
+      const sessionId = agent?.session?.id
+      if (!sessionId) continue
+      let cwd
+      try {
+        cwd = workingDirectory.get(agent.session)
+      } catch {
+        continue
+      }
+      if (!cwd) continue
+      const entity = list.find((entry) => entry?.path && normalize(entry.path) === normalize(cwd))
+      if (!entity || typeof entity.mutate !== 'function') continue
+      const ids = entity.record?.sessionIds ?? []
+      if (ids.includes(sessionId)) continue
+      try {
+        await entity.mutate((record) => ({ ...record, sessionIds: [...(record?.sessionIds ?? []), sessionId] }))
+        attached.push({ workspace: entity.path, sessionId })
+      } catch {
+        /* a rejected mutation must not disturb the poller */
+      }
+    }
+  } catch {
+    /* diagnostics only */
+  }
+  return attached
+}
+
 export function apply(ctx, config = {}) {
   const depth = Number(config.searchDepth ?? 2)
   const repoint = config.repointRegistry !== false
@@ -834,6 +889,11 @@ export function apply(ctx, config = {}) {
             `workspace-identity: 工作区已改名 ${item.from} → ${item.to}` +
               (item.registry ? '（已同步工作区注册表，重启后沙箱跟随）' : '（注册表未更新，仅会话可用）'),
           )
+        }
+
+        // Rename can drop a session out of its workspace ("未分类"); put it back.
+        for (const item of await classifySessions(ctx)) {
+          ctx.logger?.info?.(`workspace-identity: 会话 ${item.sessionId} 已重新归属 ${item.workspace}`)
         }
       } catch {
         /* polling must never throw into the host loop */

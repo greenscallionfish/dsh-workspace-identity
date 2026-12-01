@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "0.7.1",
-  "description": "工作区改名自愈：注册表在线更新 + 启动时改写会话头（单一路径，旧路径永久失效）",
+  "version": "0.8.0",
+  "description": "工作区改名自愈：注册表在线更新 + 会话自动重新归属 + 启动时改写会话头",
   "type": "module",
   "main": "index.js",
   "exports": {
