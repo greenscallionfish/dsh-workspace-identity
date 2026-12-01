@@ -300,6 +300,57 @@ function findLiveWorkspaceId(ctx, path) {
 }
 
 /**
+ * Find `link:`-installed plugins whose target sits inside a registered workspace.
+ * Those break the moment that workspace is renamed ("包不可用") — the single most
+ * common way this plugin's users lose a working install.
+ *
+ * @returns {Array<{profile: string, plugin: string, target: string, workspace: string}>}
+ */
+export function auditLinks(ctx = null) {
+  const profilesDir = join(dshHome(), 'profiles')
+
+  const raw = []
+  try {
+    const live = ctx?.workspaceRegistry ?? (typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined)
+    for (const entity of live?.list?.() ?? []) if (entity?.path) raw.push(entity.path)
+  } catch {
+    /* ignore */
+  }
+  try {
+    const state = JSON.parse(readFileSync(registryFile(), 'utf8'))
+    for (const record of Object.values(state?.tables?.workspaces ?? {})) if (record?.path) raw.push(record.path)
+  } catch {
+    /* ignore */
+  }
+  const workspaces = [...new Set(raw)].map((path) => ({ raw: path, norm: normalize(path) }))
+  if (!workspaces.length) return []
+
+  let dirs = []
+  try {
+    dirs = readdirSync(profilesDir, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+  } catch {
+    return []
+  }
+
+  const findings = []
+  for (const dir of dirs) {
+    let pkg
+    try {
+      pkg = JSON.parse(readFileSync(join(profilesDir, dir.name, 'package.json'), 'utf8'))
+    } catch {
+      continue
+    }
+    for (const [name, spec] of Object.entries(pkg.dependencies ?? {})) {
+      if (typeof spec !== 'string' || !spec.startsWith('link:')) continue
+      const target = normalize(spec.slice(5))
+      const hit = workspaces.find((ws) => target === ws.norm || target.startsWith(`${ws.norm}/`))
+      if (hit) findings.push({ profile: dir.name, plugin: name, target: spec.slice(5), workspace: hit.raw })
+    }
+  }
+  return findings
+}
+
+/**
  * Repair the workspace registry itself — no live session required.
  *
  * Prefers the live registry write (`entity.mutate`) so the sidebar and sandbox follow
@@ -478,7 +529,22 @@ export function apply(ctx, config = {}) {
         return 0
       }
     }
+
+    const checkLinks = () => {
+      if (config.auditLinks === false) return
+      try {
+        for (const finding of auditLinks(ctx)) {
+          warnOnce(
+            `插件「${finding.plugin}」是以 link 方式装在工作区内的（${finding.target}，属于 ${finding.workspace}）——` +
+              `一旦该工作区改名就会显示"包不可用"；建议把插件仓库移到工作区之外，或改用 github:/npm 安装`,
+          )
+        }
+      } catch {
+        /* diagnostics only */
+      }
+    }
     void repairRegistry()
+    checkLinks()
 
     let running = false
     const tick = async () => {
@@ -501,6 +567,7 @@ export function apply(ctx, config = {}) {
 
         // A rename can happen with no session open; catch it here as well.
         await repairRegistry()
+        checkLinks()
 
         const repaired = await sweep(ctx, { depth, repoint })
         for (const item of repaired) {

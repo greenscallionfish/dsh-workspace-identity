@@ -17,7 +17,7 @@ const root = join(tmpdir(), `dsh-wi-edge-${process.pid}`)
 const home = join(root, 'home')
 process.env.DSH_HOME = home
 
-const { heal, sweep, findRenamed, ensureMarker, repointRegistry, pruneRecords, sweepRegistry } = await import('../index.js')
+const { heal, sweep, findRenamed, ensureMarker, repointRegistry, pruneRecords, sweepRegistry, auditLinks } = await import('../index.js')
 
 const results = []
 const check = (label, ok, detail = '') => results.push({ label, ok, detail: ok ? '' : String(detail) })
@@ -276,6 +276,40 @@ writeRegistry({ WS: record(fallbackOld, ['s1'], 'WS') })
 const weakCtx = { workspaceRegistry: { list: () => [{ id: 'WS', path: fallbackOld }], get: () => ({ id: 'WS', path: fallbackOld }) } }
 const fbRepaired = await sweepRegistry(weakCtx, { depth: 2 })
 check('缺少 mutate 时回退写文件', fbRepaired[0]?.live === false && readState().tables.workspaces.WS.path === fallbackNew, JSON.stringify(fbRepaired))
+
+// ---------- 16. 链接体检（发现装在工作区内的 link 插件） ----------
+reset()
+const wsInside = join(root, 'ws-inside')
+mkdirSync(wsInside, { recursive: true })
+writeRegistry({ W: record(wsInside, [], 'W') })
+mkdirSync(join(home, 'profiles', 'p1'), { recursive: true })
+writeFileSync(
+  join(home, 'profiles', 'p1', 'package.json'),
+  JSON.stringify({
+    name: 'p1',
+    dependencies: {
+      'plugin-inside': `link:${wsInside.replace(/\\/g, '/')}`,
+      'plugin-outside': 'link:D:/dsh-plugins/whatever',
+      'plugin-npm': '^1.0.0',
+    },
+  }),
+)
+
+const findings = auditLinks(null)
+check('发现装在工作区内的 link 插件', findings.length === 1, JSON.stringify(findings))
+check('报告了插件名与工作区', findings[0]?.plugin === 'plugin-inside' && findings[0]?.workspace === wsInside)
+check('不误报工作区外的 link', !findings.some((f) => f.plugin === 'plugin-outside'))
+check('不误报 npm 依赖', !findings.some((f) => f.plugin === 'plugin-npm'))
+
+// 工作区外的情况应零告警
+reset()
+mkdirSync(join(home, 'profiles', 'p1'), { recursive: true })
+writeRegistry({ W: record(join(root, 'not-a-workspace'), [], 'W') })
+writeFileSync(
+  join(home, 'profiles', 'p1', 'package.json'),
+  JSON.stringify({ name: 'p1', dependencies: { ok: 'link:D:/dsh-plugins/x' } }),
+)
+check('全部装在工作区外时零告警', auditLinks(null).length === 0)
 
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)
