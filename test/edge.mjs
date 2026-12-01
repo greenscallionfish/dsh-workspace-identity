@@ -202,7 +202,7 @@ mkdirSync(join(home, 'workspace-identity'), { recursive: true })
 writeFileSync(recordsPath, JSON.stringify({ [regOld]: regUuid }, null, 2))
 writeRegistry({ W: record(regOld, ['session-x'], 'W') })
 
-const regRepaired = sweepRegistry({ depth: 2 })
+const regRepaired = await sweepRegistry(null, { depth: 2 })
 check('无活动会话也能修复注册表', regRepaired.length === 1, JSON.stringify(regRepaired))
 check('注册表指向新目录', readState().tables.workspaces.W.path === regNew, readState().tables.workspaces.W.path)
 check('返回了修复详情', regRepaired[0]?.from === regOld && regRepaired[0]?.to === regNew)
@@ -213,7 +213,7 @@ reset()
 mkdirSync(join(root, 'unknown-new'), { recursive: true })
 ensureMarker(join(root, 'unknown-new'))
 writeRegistry({ W: record(join(root, 'unknown-old'), [], 'W') })
-const skip = sweepRegistry({ depth: 2 })
+const skip = await sweepRegistry(null, { depth: 2 })
 check('无身份记录时不猜测', skip.length === 0)
 
 // 路径存在时补标记（mark=true）
@@ -221,7 +221,7 @@ reset()
 const healthy = join(root, 'healthy')
 mkdirSync(healthy, { recursive: true })
 writeRegistry({ W: record(healthy, [], 'W') })
-sweepRegistry({ depth: 2, mark: true })
+await sweepRegistry(null, { depth: 2, mark: true })
 check('为正常工作的区补写身份标记', existsSync(join(healthy, '.dsh-workspace-id')))
 
 // mark=false 时不写标记
@@ -229,8 +229,53 @@ reset()
 const healthy2 = join(root, 'healthy2')
 mkdirSync(healthy2, { recursive: true })
 writeRegistry({ W: record(healthy2, [], 'W') })
-sweepRegistry({ depth: 2, mark: false })
+await sweepRegistry(null, { depth: 2, mark: false })
 check('mark:false 时不写标记', !existsSync(join(healthy2, '.dsh-workspace-id')))
+
+// ---------- 15. 在线重定向（走 entity.mutate，无需重启） ----------
+reset()
+const liveOld = join(root, 'live-old')
+const liveNew = join(root, 'live-new')
+mkdirSync(liveNew, { recursive: true })
+const liveUuid = ensureMarker(liveNew)
+mkdirSync(join(home, 'workspace-identity'), { recursive: true })
+writeFileSync(recordsPath, JSON.stringify({ [liveOld]: liveUuid }, null, 2))
+writeRegistry({ WS: record(liveOld, ['s1'], 'WS') })
+
+const mutateCalls = []
+const liveCtx = {
+  workspaceRegistry: {
+    list: () => [{ id: 'WS', path: liveOld, title: 'WS' }],
+    get: (id) => (id === 'WS'
+      ? {
+          id: 'WS',
+          path: liveOld,
+          mutate: async (fn) => {
+            mutateCalls.push(fn({ path: liveOld, title: 'WS' }))
+          },
+        }
+      : undefined),
+  },
+}
+
+const liveRepaired = await sweepRegistry(liveCtx, { depth: 2 })
+check('在线重定向被调用', mutateCalls.length === 1, JSON.stringify(mutateCalls))
+check('传给 mutate 的是新路径', mutateCalls[0]?.path === liveNew, String(mutateCalls[0]?.path))
+check('结果标记为 live', liveRepaired[0]?.live === true, JSON.stringify(liveRepaired))
+check('在线成功时不改文件（避免与宿主冲突）', readState().tables.workspaces.WS.path === liveOld)
+
+// mutate 缺失时回退到写文件
+reset()
+const fallbackOld = join(root, 'fb-old')
+const fallbackNew = join(root, 'fb-new')
+mkdirSync(fallbackNew, { recursive: true })
+const fbUuid = ensureMarker(fallbackNew)
+mkdirSync(join(home, 'workspace-identity'), { recursive: true })
+writeFileSync(recordsPath, JSON.stringify({ [fallbackOld]: fbUuid }, null, 2))
+writeRegistry({ WS: record(fallbackOld, ['s1'], 'WS') })
+const weakCtx = { workspaceRegistry: { list: () => [{ id: 'WS', path: fallbackOld }], get: () => ({ id: 'WS', path: fallbackOld }) } }
+const fbRepaired = await sweepRegistry(weakCtx, { depth: 2 })
+check('缺少 mutate 时回退写文件', fbRepaired[0]?.live === false && readState().tables.workspaces.WS.path === fallbackNew, JSON.stringify(fbRepaired))
 
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)

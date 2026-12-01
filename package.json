@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "0.4.0",
-  "description": "工作区被外部改名后自动修复：注册表级自愈（无需活动会话）+ 会话 cwd + 身份标记",
+  "version": "0.5.0",
+  "description": "工作区被外部改名后自动修复：在线重写注册表（无需重启）+ 会话 cwd + 身份标记",
   "type": "module",
   "main": "index.js",
   "exports": {

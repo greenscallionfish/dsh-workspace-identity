@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 
 export const name = 'workspace-identity'
-export const inject = ['workingDirectory', 'agents']
+export const inject = ['workingDirectory', 'agents', 'workspaceRegistry']
 
 const MARKER = '.dsh-workspace-id'
 const MAX_RECORDS = 500
@@ -66,16 +66,41 @@ function writeRecords(records) {
   }
 }
 
-/** Drop records whose directory no longer exists, so the file cannot grow stale. */
-export function pruneRecords(records = readRecords()) {
+/**
+ * Drop records whose directory no longer exists — except paths a workspace still
+ * points at: those are the only clue to where a renamed folder went.
+ */
+export function pruneRecords(records = readRecords(), { keep = new Set() } = {}) {
   const kept = {}
   let removed = 0
   for (const [path, id] of Object.entries(records)) {
-    if (existsSync(path)) kept[path] = id
+    if (existsSync(path) || keep.has(normalize(path))) kept[path] = id
     else removed++
   }
   if (removed) writeRecords(kept)
   return { records: kept, removed }
+}
+
+/** Every path a workspace currently points at (live registry first, then the file). */
+function registeredPaths(ctx) {
+  const keep = new Set()
+  try {
+    const liveRegistry = ctx?.workspaceRegistry ?? (typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined)
+    for (const entity of liveRegistry?.list?.() ?? []) {
+      if (entity?.path) keep.add(normalize(entity.path))
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const state = JSON.parse(readFileSync(registryFile(), 'utf8'))
+    for (const record of Object.values(state?.tables?.workspaces ?? {})) {
+      if (record?.path) keep.add(normalize(record.path))
+    }
+  } catch {
+    /* ignore */
+  }
+  return keep
 }
 
 /** Read the identity of a directory, creating it on first sight. */
@@ -236,16 +261,54 @@ export async function heal(ctx, agent, { depth = 2, repoint = true } = {}) {
 }
 
 /**
+ * Repoint the LIVE workspace registry through the host's own write channel.
+ * Editing workspace.json is not enough: the running host keeps its own copy in memory
+ * and would overwrite the file on its next write.
+ *
+ * `entity.mutate` is the same channel dsh-workspace-mover uses.
+ */
+export async function repointLive(ctx, workspaceId, newPath) {
+  const registry = ctx?.workspaceRegistry ?? (typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined)
+  if (!registry || typeof registry.get !== 'function') return false
+  let entity
+  try {
+    entity = registry.get(workspaceId)
+  } catch {
+    return false
+  }
+  if (!entity || typeof entity.mutate !== 'function') return false
+  try {
+    await entity.mutate((record) => ({ ...record, path: newPath }))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Find the live workspace id whose registered path equals `path`. */
+function findLiveWorkspaceId(ctx, path) {
+  const registry = ctx?.workspaceRegistry ?? (typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined)
+  if (!registry || typeof registry.list !== 'function') return null
+  try {
+    for (const entity of registry.list()) {
+      if (entity && normalize(entity.path) === normalize(path)) return entity.id
+    }
+  } catch {
+    /* registry not readable */
+  }
+  return null
+}
+
+/**
  * Repair the workspace registry itself — no live session required.
  *
- * This is the case that polling live agents cannot cover: the folder is renamed while
- * nothing is open, so no agent ever observes the missing path. Here we walk every
- * registered workspace, give it an identity marker, and repoint the ones whose path
- * vanished to the sibling that carries the same UUID.
+ * Prefers the live registry write (`entity.mutate`) so the sidebar and sandbox follow
+ * immediately; falls back to editing workspace.json when no registry service exists
+ * (plain-node tests) or the channel is unavailable.
  *
- * @returns {Array<{id: string, title: string, from: string, to: string}>}
+ * @returns {Promise<Array<{id: string, title: string, from: string, to: string, live: boolean}>>}
  */
-export function sweepRegistry({ depth = 2, mark = true } = {}) {
+export async function sweepRegistry(ctx = null, { depth = 2, mark = true } = {}) {
   const file = registryFile()
   let state
   try {
@@ -254,16 +317,37 @@ export function sweepRegistry({ depth = 2, mark = true } = {}) {
     return []
   }
 
-  const workspaces = state?.tables?.workspaces
-  if (!workspaces || typeof workspaces !== 'object') return []
+  const fileWorkspaces = state?.tables?.workspaces
+  if (!fileWorkspaces || typeof fileWorkspaces !== 'object') return []
+
+  // The live registry is the source of truth: it can disagree with the file (the host
+  // loaded it at boot and may still hold an old path we already rewrote on disk).
+  let source = null
+  try {
+    const liveRegistry = ctx?.workspaceRegistry ?? (typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined)
+    const list = liveRegistry?.list?.()
+    if (Array.isArray(list) && list.length > 0) {
+      source = list.map((entity) => ({ id: entity.id, path: entity.path, title: entity.title }))
+    }
+  } catch {
+    /* fall back to the file */
+  }
+  if (!source) {
+    source = Object.entries(fileWorkspaces).map(([id, record]) => ({
+      id,
+      path: record?.path,
+      title: record?.title,
+    }))
+  }
 
   const records = readRecords()
   const repaired = []
   let recordsChanged = false
+  let fileChanged = false
 
-  for (const [id, record] of Object.entries(workspaces)) {
-    if (!record || typeof record.path !== 'string') continue
-    const path = record.path
+  for (const entry of source) {
+    const { id, path } = entry
+    if (!path || typeof path !== 'string') continue
 
     if (existsSync(path)) {
       // Mark it now so a future rename is identifiable even with no session open.
@@ -281,22 +365,44 @@ export function sweepRegistry({ depth = 2, mark = true } = {}) {
       continue
     }
 
+    // Case A: the file already knows the new path for this same workspace id
+    // (we rewrote it while the host still held the old one). Adopt it.
+    const fileRecord = fileWorkspaces[id]
+    if (fileRecord && typeof fileRecord.path === 'string' && existsSync(fileRecord.path)) {
+      if (normalize(fileRecord.path) !== normalize(path)) {
+        const live = await repointLive(ctx, id, fileRecord.path)
+        repaired.push({ id, title: entry.title ?? '', from: path, to: fileRecord.path, live })
+      }
+      continue
+    }
+
+    // Case B: identify the renamed folder by its identity marker.
     const uuid = records[path]
-    if (!uuid) continue // cannot identify safely without an identity
+    if (!uuid) continue
 
     const found = findRenamed(path, uuid, depth)
     if (!found) continue
 
-    record.path = found
-    record.updatedAt = new Date().toISOString()
+    const liveId = findLiveWorkspaceId(ctx, path) ?? id
+    const live = await repointLive(ctx, liveId, found)
+
     records[found] = uuid
     recordsChanged = true
-    repaired.push({ id, title: record.title ?? '', from: path, to: found })
+    repaired.push({ id: liveId, title: entry.title ?? '', from: path, to: found, live })
+
+    if (!live) {
+      const record = fileWorkspaces[id]
+      if (record && typeof record.path === 'string') {
+        record.path = found
+        record.updatedAt = new Date().toISOString()
+        fileChanged = true
+      }
+    }
   }
 
   if (recordsChanged) writeRecords(records)
 
-  if (repaired.length) {
+  if (fileChanged) {
     try {
       copyFileSync(file, `${file}.bak`)
       const temp = `${file}.${process.pid}.tmp`
@@ -347,9 +453,10 @@ export function apply(ctx, config = {}) {
   }
 
   ctx.effect(() => {
-    // Stale records (folders that no longer exist) are dropped at startup.
+    // Stale records are dropped — but never a path some workspace still points at,
+    // because that record is how we recognise where the folder went.
     try {
-      const { removed } = pruneRecords()
+      const { removed } = pruneRecords(readRecords(), { keep: registeredPaths(ctx) })
       if (removed) ctx.logger?.info?.(`workspace-identity: 清理了 ${removed} 条失效路径记录`)
     } catch {
       /* ignore */
@@ -357,13 +464,21 @@ export function apply(ctx, config = {}) {
 
     // Repair the registry before anything else needs it (covers renames made while
     // nothing was open — the case live-agent polling cannot see).
-    try {
-      for (const item of sweepRegistry({ depth, mark: config.markAllWorkspaces !== false })) {
-        ctx.logger?.info?.(`workspace-identity: 工作区已改名 ${item.from} → ${item.to}（已更新注册表）`)
+    const repairRegistry = async () => {
+      try {
+        const repaired = await sweepRegistry(ctx, { depth, mark: config.markAllWorkspaces !== false })
+        for (const item of repaired) {
+          ctx.logger?.info?.(
+            `workspace-identity: 工作区已改名 ${item.from} → ${item.to}` +
+              (item.live ? '（已在线更新注册表，无需重启）' : '（已写入注册表文件，重启后生效）'),
+          )
+        }
+        return repaired.length
+      } catch {
+        return 0
       }
-    } catch {
-      /* registry repair is best effort */
     }
+    void repairRegistry()
 
     let running = false
     const tick = async () => {
@@ -383,6 +498,9 @@ export function apply(ctx, config = {}) {
         } catch {
           /* best effort */
         }
+
+        // A rename can happen with no session open; catch it here as well.
+        await repairRegistry()
 
         const repaired = await sweep(ctx, { depth, repoint })
         for (const item of repaired) {
