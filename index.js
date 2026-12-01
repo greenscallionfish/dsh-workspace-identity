@@ -558,6 +558,15 @@ async function reconcileSessionHeadersInner(ctx, get) {
           /* leaving the old artifact is harmless; never fail the repair for it */
         }
         repaired.push(sessionId)
+
+        // The header now matches, so the host can validate and adopt the session again
+        // (this is what the "会话修复" step in the sidebar does manually).
+        try {
+          const entity = registry?.list?.().find((entry) => normalize(entry.path) === normalize(workspace.path))
+          if (entity && !entity.record?.sessionIds?.includes(sessionId)) await entity.attachSession?.(sessionId)
+        } catch {
+          /* grouping is cosmetic; a failed attach never undoes the header repair */
+        }
       } catch (error) {
         skipped.push({ id: sessionId, reason: String(error?.message ?? error) })
       }
@@ -746,14 +755,22 @@ export async function classifySessions(ctx) {
       }
       if (!cwd) continue
       const entity = list.find((entry) => entry?.path && normalize(entry.path) === normalize(cwd))
-      if (!entity || typeof entity.mutate !== 'function') continue
+      if (!entity) continue
       const ids = entity.record?.sessionIds ?? []
       if (ids.includes(sessionId)) continue
       try {
-        await entity.mutate((record) => ({ ...record, sessionIds: [...(record?.sessionIds ?? []), sessionId] }))
+        // attachSession validates the DURABLE session header against the workspace path
+        // (and remembers the path); a raw mutate would be filtered out by candidateMatches.
+        if (typeof entity.attachSession === 'function') {
+          await entity.attachSession(sessionId)
+        } else if (typeof entity.mutate === 'function') {
+          await entity.mutate((record) => ({ ...record, sessionIds: [...(record?.sessionIds ?? []), sessionId] }))
+        } else {
+          continue
+        }
         attached.push({ workspace: entity.path, sessionId })
       } catch {
-        /* a rejected mutation must not disturb the poller */
+        /* header still names the old folder — the startup rewrite will fix it */
       }
     }
   } catch {
