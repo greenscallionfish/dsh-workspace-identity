@@ -43,35 +43,38 @@
   </g>
 
   <!-- 右侧示意：旧目录 → 新目录 -->
-  <g transform="translate(690,54)">
-    <!-- 旧目录（失效） -->
-    <g opacity="0.9">
-      <path d="M0 34 h34 l10 12 h46 a8 8 0 0 1 8 8 v66 a8 8 0 0 1 -8 8 H8 a8 8 0 0 1 -8 -8 V42 a8 8 0 0 1 8 -8 z"
-            fill="none" stroke="#475569" stroke-width="1.6" stroke-dasharray="6 5"/>
-      <text x="49" y="96" fill="#64748B" font-size="13" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="middle">D:\old</text>
-      <line x1="-6" y1="34" x2="104" y2="128" stroke="#475569" stroke-width="1.2" opacity="0.5"/>
-    </g>
+  <g transform="translate(676,58)" font-family="Inter, 'Segoe UI', system-ui, Arial, sans-serif">
+    <!-- 列标题 -->
+    <text x="50" y="14" fill="#64748B" font-size="11" font-weight="600" letter-spacing="1.6" text-anchor="middle">BEFORE</text>
+    <text x="266" y="14" fill="#67E8F9" font-size="11" font-weight="600" letter-spacing="1.6" text-anchor="middle">AFTER</text>
+
+    <!-- 旧目录（已失效） -->
+    <path d="M8 34 h34 l10 12 h38 a8 8 0 0 1 8 8 v58 a8 8 0 0 1 -8 8 H16 a8 8 0 0 1 -8 -8 V42 a8 8 0 0 1 8 -8 z"
+          fill="#0E1522" stroke="#475569" stroke-width="1.6" stroke-dasharray="6 5"/>
+    <line x1="14" y1="42" x2="88" y2="116" stroke="#64748B" stroke-width="1.4" opacity="0.65"/>
+    <text x="50" y="146" fill="#64748B" font-size="12.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="middle">D:\old</text>
 
     <!-- 箭头 -->
-    <g transform="translate(116,72)">
-      <line x1="0" y1="8" x2="76" y2="8" stroke="url(#accent)" stroke-width="2" stroke-linecap="round"/>
-      <path d="M68 1 l10 7 l-10 7" fill="none" stroke="url(#accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <g>
+      <line x1="118" y1="80" x2="196" y2="80" stroke="#38BDF8" stroke-width="2.4" stroke-linecap="round"/>
+      <path d="M186 72 l12 8 l-12 8" fill="none" stroke="#22D3EE" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="157" y="66" fill="#38BDF8" font-size="10.5" font-weight="600" letter-spacing="1" text-anchor="middle">RENAME</text>
     </g>
 
     <!-- 新目录（生效） -->
-    <g transform="translate(204,0)">
-      <path d="M0 34 h34 l10 12 h46 a8 8 0 0 1 8 8 v66 a8 8 0 0 1 -8 8 H8 a8 8 0 0 1 -8 -8 V42 a8 8 0 0 1 8 -8 z"
+    <g transform="translate(216,0)">
+      <path d="M8 34 h34 l10 12 h38 a8 8 0 0 1 8 8 v58 a8 8 0 0 1 -8 8 H16 a8 8 0 0 1 -8 -8 V42 a8 8 0 0 1 8 -8 z"
             fill="url(#folderFill)" stroke="#38BDF8" stroke-width="1.8"/>
-      <text x="49" y="96" fill="#7DD3FC" font-size="13" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="middle">D:\new</text>
-      <circle cx="88" cy="40" r="9" fill="#0B1220" stroke="#22D3EE" stroke-width="1.6"/>
-      <path d="M84 40 l3 3 l6 -6" fill="none" stroke="#22D3EE" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="98" cy="34" r="9" fill="#0B1220" stroke="#22D3EE" stroke-width="1.6"/>
+      <path d="M94 34 l3 3 l6 -6" fill="none" stroke="#22D3EE" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="50" y="146" fill="#7DD3FC" font-size="12.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="middle">D:\new</text>
     </g>
 
     <!-- UUID 身份标记 -->
-    <g transform="translate(0,142)">
-      <rect x="0" y="0" width="308" height="34" rx="8" fill="#0E2436" stroke="#1B3B52"/>
+    <g transform="translate(0,164)">
+      <rect x="0" y="0" width="316" height="34" rx="8" fill="#0E2436" stroke="#1B3B52"/>
       <text x="14" y="22" fill="#64748B" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">.dsh-workspace-id</text>
-      <text x="163" y="22" fill="#67E8F9" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">62861e70…</text>
+      <text x="164" y="22" fill="#67E8F9" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">62861e70…</text>
     </g>
   </g>
 </svg>
