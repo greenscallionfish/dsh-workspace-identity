@@ -347,6 +347,36 @@ export function auditLinks(ctx = null) {
       if (hit) findings.push({ profile: dir.name, plugin: name, target: spec.slice(5), workspace: hit.raw })
     }
   }
+
+  // Shadow copies: a workspace that still holds a package with the same name as a
+  // link-installed plugin. Editing that copy changes nothing and says nothing.
+  const linked = new Map()
+  for (const dir of dirs) {
+    let pkg
+    try {
+      pkg = JSON.parse(readFileSync(join(profilesDir, dir.name, 'package.json'), 'utf8'))
+    } catch {
+      continue
+    }
+    for (const [name, spec] of Object.entries(pkg.dependencies ?? {})) {
+      if (typeof spec === 'string' && spec.startsWith('link:')) linked.set(name, spec.slice(5))
+    }
+  }
+
+  for (const workspace of workspaces) {
+    let shadow
+    try {
+      shadow = JSON.parse(readFileSync(join(workspace.raw, 'package.json'), 'utf8'))
+    } catch {
+      continue
+    }
+    const name = shadow?.name
+    if (!name || !linked.has(name)) continue
+    const target = linked.get(name)
+    if (normalize(target) === workspace.norm) continue // the link points here: not a shadow
+    findings.push({ profile: null, plugin: name, target, workspace: workspace.raw, shadow: true })
+  }
+
   return findings
 }
 
@@ -534,6 +564,14 @@ export function apply(ctx, config = {}) {
       if (config.auditLinks === false) return
       try {
         for (const finding of auditLinks(ctx)) {
+          if (finding.shadow) {
+            warnOnce(
+              `工作区「${finding.workspace}」里放着一份插件「${finding.plugin}」的副本，` +
+                `但插件实际链接的是「${finding.target}」——改副本不会生效，也不会有任何提示。` +
+                `建议删掉副本，或把链接指向你真正在维护的那份`,
+            )
+            continue
+          }
           warnOnce(
             `插件「${finding.plugin}」是以 link 方式装在工作区内的（${finding.target}，属于 ${finding.workspace}）——` +
               `一旦该工作区改名就会显示"包不可用"；建议把插件仓库移到工作区之外，或改用 github:/npm 安装`,

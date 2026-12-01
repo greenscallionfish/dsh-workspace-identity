@@ -311,6 +311,36 @@ writeFileSync(
 )
 check('全部装在工作区外时零告警', auditLinks(null).length === 0)
 
+// 影子副本：工作区里放着同名插件，但链接指向别处
+reset()
+const shadowWs = join(root, 'shadow-ws')
+mkdirSync(shadowWs, { recursive: true })
+writeFileSync(join(shadowWs, 'package.json'), JSON.stringify({ name: 'plugin-x', version: '1.0.0' }))
+writeRegistry({ W: record(shadowWs, [], 'W') })
+mkdirSync(join(home, 'profiles', 'p1'), { recursive: true })
+writeFileSync(
+  join(home, 'profiles', 'p1', 'package.json'),
+  JSON.stringify({ name: 'p1', dependencies: { 'plugin-x': 'link:D:/dsh-plugins/plugin-x' } }),
+)
+const shadowFindings = auditLinks(null)
+check('发现工作区里的影子副本', shadowFindings.some((f) => f.shadow === true && f.plugin === 'plugin-x'), JSON.stringify(shadowFindings))
+check('影子副本标注了真实链接目标', shadowFindings.find((f) => f.shadow)?.target === 'D:/dsh-plugins/plugin-x')
+
+// 链接就指向工作区本身时，不算影子
+reset()
+const selfWs = join(root, 'self-ws')
+mkdirSync(selfWs, { recursive: true })
+writeFileSync(join(selfWs, 'package.json'), JSON.stringify({ name: 'plugin-y', version: '1.0.0' }))
+writeRegistry({ W: record(selfWs, [], 'W') })
+mkdirSync(join(home, 'profiles', 'p1'), { recursive: true })
+writeFileSync(
+  join(home, 'profiles', 'p1', 'package.json'),
+  JSON.stringify({ name: 'p1', dependencies: { 'plugin-y': `link:${selfWs.replace(/\\/g, '/')}` } }),
+)
+const selfFindings = auditLinks(null)
+check('链接指向工作区本身时不算影子', !selfFindings.some((f) => f.shadow === true), JSON.stringify(selfFindings))
+check('但会报告装在工作区内', selfFindings.some((f) => f.plugin === 'plugin-y' && !f.shadow))
+
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)
 console.log(`\n${passed}/${results.length} 通过`)
