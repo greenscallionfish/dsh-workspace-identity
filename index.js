@@ -1,26 +1,27 @@
 /**
  * dsh-workspace-identity
  *
- * DSH binds a session to a workspace by its path string. Rename that folder in Explorer
- * and either the session header `cwd` or the workspace registry points at a directory
- * that no longer exists — the next turn fails with
- * `working-directory: directory does not exist`.
+ * DSH binds a session to a workspace by path string in several independent places:
+ *   - the live session cwd (projection)
+ *   - the session log header `cwd`
+ *   - `workspace.json` → workspaces[].path (this is what the file sandbox and the
+ *     sidebar read)
  *
- * DSH validates the directory *before* `agent/pre-step` runs, so healing at pre-step is
- * too late. This plugin instead polls live agents and repairs the working directory as
- * soon as the folder disappears, so the guard never sees a missing path.
+ * Renaming the folder outside DSH invalidates all of them. This plugin keeps an
+ * identity file (`.dsh-workspace-id`) per workspace and, when a path disappears,
+ * finds the renamed folder by UUID and repairs what it safely can:
  *
- * Identity: every workspace carries a `.dsh-workspace-id` file (UUID) and
- * `~/.dsh/workspace-identity/records.json` maps `path → UUID`. When a path vanishes, the
- * new folder is located by matching that UUID among siblings.
+ *   1. the live session cwd  → `workingDirectory.set()`  (verified: turn keeps working)
+ *   2. the workspace registry → rewrite that record's path (verified: sandbox follows
+ *      after the next DSH start; runtime sandbox keeps the old root until then)
  *
- * Narrow on purpose: it does not move folders, rewrite session logs, or touch the
- * workspace registry.
+ * It does NOT rewrite session log headers — that is `dsh-workspace-mover`'s job.
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 
 export const name = 'workspace-identity'
@@ -28,6 +29,7 @@ export const inject = ['workingDirectory', 'agents']
 
 const MARKER = '.dsh-workspace-id'
 const MAX_RECORDS = 500
+const SELF_DIR = fileURLToPath(new URL('.', import.meta.url))
 
 function dshHome() {
   return process.env.DSH_HOME ?? join(homedir(), '.dsh')
@@ -35,6 +37,14 @@ function dshHome() {
 
 function recordFile() {
   return join(dshHome(), 'workspace-identity', 'records.json')
+}
+
+function registryFile() {
+  return join(dshHome(), 'storages', 'workspace.json')
+}
+
+function normalize(value) {
+  return String(value ?? '').replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
 }
 
 function readRecords() {
@@ -52,8 +62,20 @@ function writeRecords(records) {
     mkdirSync(dirname(recordFile()), { recursive: true })
     writeFileSync(recordFile(), `${JSON.stringify(Object.fromEntries(entries), null, 2)}\n`, 'utf8')
   } catch {
-    /* housekeeping only: never fail a turn because the record could not be saved */
+    /* housekeeping only */
   }
+}
+
+/** Drop records whose directory no longer exists, so the file cannot grow stale. */
+export function pruneRecords(records = readRecords()) {
+  const kept = {}
+  let removed = 0
+  for (const [path, id] of Object.entries(records)) {
+    if (existsSync(path)) kept[path] = id
+    else removed++
+  }
+  if (removed) writeRecords(kept)
+  return { records: kept, removed }
 }
 
 /** Read the identity of a directory, creating it on first sight. */
@@ -91,7 +113,7 @@ export function findRenamed(oldPath, id, depth = 2) {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue
       const candidate = join(root, entry.name)
-      if (candidate.toLowerCase() === resolve(oldPath).toLowerCase()) continue
+      if (normalize(candidate) === normalize(oldPath)) continue
       try {
         if (readFileSync(join(candidate, MARKER), 'utf8').trim() === id) return candidate
       } catch {
@@ -103,9 +125,67 @@ export function findRenamed(oldPath, id, depth = 2) {
 }
 
 /**
- * Repair one agent's working directory. Returns the new path when it moved, else null.
+ * Point the workspace registry record at the new path, so the file sandbox and the
+ * sidebar follow after the next DSH start. Returns true when the record changed.
+ *
+ * Safety first: someone else (the host, or dsh-workspace-mover) owns this file. So we
+ * validate the shape, refuse to write if it changed underneath us, keep a `.bak`, and
+ * replace the file atomically — a half-written registry would lose every workspace.
  */
-export async function heal(ctx, agent, { depth = 2 } = {}) {
+export function repointRegistry(oldPath, newPath, sessionId = null) {
+  const file = registryFile()
+
+  let before
+  let state
+  try {
+    before = statSync(file)
+    state = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return false
+  }
+
+  const workspaces = state?.tables?.workspaces
+  if (!workspaces || typeof workspaces !== 'object') return false
+
+  let changed = false
+  for (const record of Object.values(workspaces)) {
+    // Only touch records that clearly belong to this shape of file.
+    if (!record || typeof record.path !== 'string' || typeof record.title !== 'string') continue
+    if (normalize(record.path) !== normalize(oldPath)) continue
+    // When we know the session, only touch the workspace that owns it.
+    if (sessionId && Array.isArray(record.sessionIds) && record.sessionIds.length > 0) {
+      if (!record.sessionIds.includes(sessionId)) continue
+    }
+    record.path = newPath
+    record.updatedAt = new Date().toISOString()
+    changed = true
+  }
+  if (!changed) return false
+
+  // Someone else wrote between our read and now: back off instead of clobbering.
+  try {
+    const now = statSync(file)
+    if (now.mtimeMs !== before.mtimeMs || now.size !== before.size) return false
+  } catch {
+    return false
+  }
+
+  try {
+    copyFileSync(file, `${file}.bak`)
+    const temp = `${file}.${process.pid}.tmp`
+    writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    renameSync(temp, file)
+  } catch {
+    return false
+  }
+  return true
+}
+
+/**
+ * Repair one agent's working directory.
+ * @returns {Promise<{from: string, to: string, registry: boolean} | null>}
+ */
+export async function heal(ctx, agent, { depth = 2, repoint = true } = {}) {
   const session = agent?.session
   if (!session) return null
 
@@ -117,7 +197,6 @@ export async function heal(ctx, agent, { depth = 2 } = {}) {
   }
   if (!cwd) return null
 
-  // Directory is fine: make sure it carries an identity for the future.
   if (existsSync(cwd)) {
     try {
       const id = ensureMarker(cwd)
@@ -127,7 +206,7 @@ export async function heal(ctx, agent, { depth = 2 } = {}) {
         writeRecords(records)
       }
     } catch {
-      /* read-only workspace: nothing to remember */
+      /* read-only workspace */
     }
     return null
   }
@@ -139,14 +218,25 @@ export async function heal(ctx, agent, { depth = 2 } = {}) {
   if (!found) return null
 
   await ctx.workingDirectory.set(agent, found)
+
   const records = readRecords()
   records[found] = id
   writeRecords(records)
-  return found
+
+  let registry = false
+  if (repoint) {
+    try {
+      registry = repointRegistry(cwd, found, session.id ?? null)
+    } catch {
+      /* registry writes are best effort */
+    }
+  }
+
+  return { from: cwd, to: found, registry }
 }
 
-/** One polling pass over every live agent. Returns the repairs performed. */
-export async function sweep(ctx, { depth = 2 } = {}) {
+/** One polling pass over every live agent. */
+export async function sweep(ctx, { depth = 2, repoint = true } = {}) {
   let agents = []
   try {
     agents = ctx.agents?.list?.() ?? []
@@ -157,8 +247,8 @@ export async function sweep(ctx, { depth = 2 } = {}) {
   const repaired = []
   for (const agent of agents) {
     try {
-      const healed = await heal(ctx, agent, { depth })
-      if (healed) repaired.push({ session: agent.session?.id, path: healed })
+      const result = await heal(ctx, agent, { depth, repoint })
+      if (result) repaired.push({ session: agent.session?.id, ...result })
     } catch {
       /* one bad agent must not stop the sweep */
     }
@@ -168,18 +258,53 @@ export async function sweep(ctx, { depth = 2 } = {}) {
 
 export function apply(ctx, config = {}) {
   const depth = Number(config.searchDepth ?? 2)
+  const repoint = config.repointRegistry !== false
   const intervalMs = Math.max(500, Number(config.pollIntervalMs ?? 2000))
+  const warned = new Set()
+  const warnOnce = (message) => {
+    if (warned.has(message)) return
+    warned.add(message)
+    try {
+      ctx.logger?.warn?.(`workspace-identity: ${message}`)
+    } catch {
+      /* logging must never throw */
+    }
+  }
 
-  // Repair before the user's next turn reaches the directory guard.
   ctx.effect(() => {
+    // Stale records (folders that no longer exist) are dropped at startup.
+    try {
+      const { removed } = pruneRecords()
+      if (removed) ctx.logger?.info?.(`workspace-identity: 清理了 ${removed} 条失效路径记录`)
+    } catch {
+      /* ignore */
+    }
+
     let running = false
     const tick = async () => {
       if (running) return
       running = true
       try {
-        const repaired = await sweep(ctx, { depth })
+        // Packaging hazard: a link-installed plugin breaks when its own folder is renamed.
+        try {
+          for (const agent of ctx.agents?.list?.() ?? []) {
+            const cwd = ctx.workingDirectory.get(agent.session)
+            if (cwd && normalize(SELF_DIR).startsWith(`${normalize(cwd)}/`)) {
+              warnOnce(
+                `插件自身位于工作区内（${SELF_DIR}）——工作区改名会让插件包不可用，建议把插件仓库移到固定目录或改用 github: 安装`,
+              )
+            }
+          }
+        } catch {
+          /* best effort */
+        }
+
+        const repaired = await sweep(ctx, { depth, repoint })
         for (const item of repaired) {
-          ctx.logger?.info?.(`workspace-identity: 工作区已改名，会话 ${item.session} 切换到 ${item.path}`)
+          ctx.logger?.info?.(
+            `workspace-identity: 工作区已改名 ${item.from} → ${item.to}` +
+              (item.registry ? '（已同步工作区注册表，重启后沙箱跟随）' : '（注册表未更新，仅会话可用）'),
+          )
         }
       } catch {
         /* polling must never throw into the host loop */
@@ -187,6 +312,7 @@ export function apply(ctx, config = {}) {
         running = false
       }
     }
+
     const timer = setInterval(tick, intervalMs)
     void tick()
     return () => clearInterval(timer)

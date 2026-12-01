@@ -1,51 +1,49 @@
 # dsh-workspace-identity
 
-> ⚠️ **先读这段**：本插件只修复**运行中会话的 cwd**，让"改名后的这一轮"不报错。
-> 它**不更新**沙箱根目录、**不改写**会话日志头、**不修改**工作区注册表。
-> 真要正式搬家/改名，请用 [`dsh-workspace-mover`](https://github.com/PianoPrince/dsh-workspace-mover) 的搬家向导。
+> 工作区文件夹被**外部改名**后，让 DSH 会话继续可用，并尽量把系统里的路径记录一起修正。
 
-## 它做什么
+## 它修什么（两处）
 
-DSH 用路径字符串把会话绑定到工作区。在 DSH 之外把工作区文件夹改名后，会话的目录会失效。
-本插件给每个工作区一个身份文件（`.dsh-workspace-id`，UUID），每 2 秒轮询活动会话，
-目录消失时按 UUID 在上级目录里找到新路径，并调用 `workingDirectory.set()` 把会话切过去。
+DSH 把会话绑到工作区时，路径存在 **三处独立记录**里：
 
-结果：**改名之后的那一轮不会报 `working-directory: directory does not exist`**。
+| 记录 | 谁在用 | 本插件是否修 |
+|---|---|---|
+| 会话运行时 cwd（projection） | 模型读写文件 | ✅ **立即修**，这一轮继续可用 |
+| `workspace.json` → `workspaces[].path` | **文件沙箱、侧边栏** | ✅ 自动改写，**DSH 重启后生效** |
+| 会话日志头 `cwd` | 持久化归属、mover 体检 | ❌ 不动（留给 `dsh-workspace-mover`） |
 
-## 实测（2026-11-30，真实工作区改名）
-
-把真实工作区 `D:\mini_project` 改名成 `D:\dsh-token-gate`：
-
-| 检查项 | 结果 |
-|---|---|
-| 会话 cwd 自动切换 | ✅ `working directory changed ... → D:\dsh-token-gate` |
-| 那一轮是否报错 | ✅ 没有，消息正常送达 |
-| **沙箱根目录** | ❌ 仍是 `D:\mini_project` → 所有 shell 命令、文件写入被拒（`ENOENT realpath`） |
-| **会话日志头 `cwd`** | ❌ 仍是旧路径 → `mover_list_sessions` 把会话标为 `orphaned`，**重启后仍会失效** |
-| **其他插件** | ❌ 依赖绝对路径的插件会坏（实测 token-gate 因此加载失败） |
-
-**结论**：这是"**止血**"，不是"**治愈**"。它把"立刻报错"推迟成"重启才报错"，同时系统其余部分
-仍指向旧路径。正式改名请用 mover 的向导（它改注册表 + 重写会话头，是完整方案）。
+所以：**改名后不用手动，会话立刻能用；沙箱要等下次重启**（因为运行时沙箱根目录不会热更新）。
 
 ## 它怎么做
 
 1. 会话在正常目录运行时，往工作区写 `.dsh-workspace-id`（UUID），
    并在 `~/.dsh/workspace-identity/records.json` 记录 `路径 → UUID`
-2. 每 2 秒轮询一次活动会话（`ctx.agents.list()`）
-3. 目录消失时，在旧路径的上级目录里找带相同 UUID 的文件夹（默认向上 2 层）
-4. 命中则调用 `workingDirectory.set()` 把会话切到新路径
+2. 每 2 秒轮询活动会话（`ctx.agents.list()`）
+3. 目录消失时，在旧路径的上级目录里按 UUID 找回新目录（默认向上 2 层）
+4. 命中后：
+   - `workingDirectory.set()` 把会话切过去
+   - 把 `workspace.json` 里对应工作区的 `path` 改成新路径（只改属于该会话的那条记录）
+5. 启动时清理指向已不存在目录的脏记录
 
-## 为什么是轮询，不是 `pre-step`
+## 实测（2026-11-30 / 12-01）
 
-实测：DSH 的目录校验（`@deepseek-ai/dsh-working-directory` 的 `ensure()`）在
-`agent/pre-step` **之前**执行。挂在 pre-step 上自愈太晚，拦不住报错。
+| 场景 | 结果 |
+|---|---|
+| 副本目录改名 | ✅ 会话 cwd 自愈，无报错 |
+| **真实工作区改名** | ✅ cwd 自愈、无报错；沙箱在**重启后**跟随新路径 |
+| 不修的情况（0.2.x） | ❌ 沙箱/注册表仍指旧路径，需手动改 `workspace.json` + 重启 |
 
 ## 边界
 
-- 只修会话的 `cwd`；**不动**沙箱策略、会话日志头、工作区注册表
-- 侧边栏那条工作区记录仍指向旧路径
-- 改名后若在轮询间隔内**立刻**发消息，仍有极小概率撞上校验（可调小 `pollIntervalMs`）
-- 找不到同 UUID 的目录时不插手，保留 DSH 原本的报错
+- 会在工作区根目录写一个 `.dsh-workspace-id`（一行 UUID）。**它是本插件的身份标记，
+  删掉会在下次运行时重新生成**；建议把它加进你仓库的 `.gitignore`（本仓库已加）。
+- **不改写会话日志头**：`mover_list_sessions` 仍可能显示该会话路径失效；
+  需要彻底整理时用 [`dsh-workspace-mover`](https://github.com/PianoPrince/dsh-workspace-mover) 的搬家向导
+- 注册表写入是**尽力而为且安全优先**：先备份 `workspace.json.bak`，用临时文件原子替换；
+  如果文件在我们读取后被别人改过，会放弃写入而不是覆盖。宿主运行中若回写了该文件，
+  本次修改可能被覆盖，下次轮询会重试
+- 沙箱根目录**不会热更新**，必须重启 DSH
+- 改名后若在轮询间隔内立刻发消息，仍可能撞上校验（可调小 `pollIntervalMs`）
 
 ## 配置
 
@@ -53,33 +51,43 @@ DSH 用路径字符串把会话绑定到工作区。在 DSH 之外把工作区�
 - id: workspace-identity
   name: 'dsh-workspace-identity'
   config:
-    searchDepth: 2          # 从旧路径往上找几层（默认 2）
-    pollIntervalMs: 2000    # 轮询间隔（默认 2 秒，最小 500）
+    searchDepth: 2            # 向上找几层（默认 2）
+    pollIntervalMs: 2000      # 轮询间隔（默认 2 秒，最小 500）
+    repointRegistry: true     # 是否同步改写 workspace.json（默认 true）
 ```
 
 ## 安装
 
-```powershell
-dsh plugin --profile desktop add link:D:/mini_project/dsh-workspace-identity
-# 或仓库公开后
+**推荐：装成副本，彻底不受路径影响**
+
+```sh
 dsh plugin --profile desktop add github:greenscallionfish/dsh-workspace-identity
 ```
 
-⚠️ 装完需重启 DSH；`github:` 要求仓库是 Public。
+**本地开发：从固定目录链接**
 
-## 与已有方案的关系
+```powershell
+dsh plugin --profile desktop add link:D:/dsh-plugins/dsh-workspace-identity
+```
 
-| 方案 | 触发方式 | 完整性 |
-|---|---|---|
-| [`dsh-workspace-mover`](https://github.com/PianoPrince/dsh-workspace-mover) | 手动点「工作区搬家向导」/「会话修复」 | **完整**（注册表 + 会话头 + 备份 + 回收站） |
-| [`@reed-io/dsh-workspace-move`](https://github.com/ame-code/dsh-workspace-move) | 从其侧栏对话框移动 | 完整（改写会话头 + 注册表） |
-| **本插件** | 全自动 | **仅运行时 cwd**，其余仍失效 |
+> ⚠️ **不要把插件仓库放在会被改名/移动的工作区里**。`link:` 是路径依赖的，
+> 工作区一改名就会显示「包不可用」。本插件会在启动时检测到这种情况并记一条警告。
+>
+> ⚠️ 装完或升级后需要重启 DSH（宿主侧代码，热重载只换客户端 bundle）。
 
 ## 自测
 
 ```
-node test/run.mjs     # 15 项：标记写入 / 改名找回 / 稳定 / 不误认 / sweep
+node test/run.mjs     # 20 项：标记 / 改名找回 / 注册表重定向 / 稳定 / 不误认 / sweep / 清理
 ```
+
+## 与已有方案的关系
+
+| 方案 | 触发 | 覆盖范围 |
+|---|---|---|
+| [`dsh-workspace-mover`](https://github.com/PianoPrince/dsh-workspace-mover) | 手动点「搬家向导」/「会话修复」 | 完整（注册表 + 会话头 + 备份 + 回收站） |
+| [`@reed-io/dsh-workspace-move`](https://github.com/ame-code/dsh-workspace-move) | 从其侧栏对话框移动 | 完整 |
+| **本插件** | **全自动** | 运行时 cwd + 注册表；不碰会话头 |
 
 ## 许可
 

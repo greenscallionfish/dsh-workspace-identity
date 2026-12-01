@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "0.2.1",
-  "description": "仅修复运行中会话的 cwd：工作区被外部改名后让当前这一轮不报错（正式搬家请用 dsh-workspace-mover）",
+  "version": "0.3.0",
+  "description": "工作区被外部改名后自动修复会话 cwd 与工作区注册表，使沙箱在重启后跟随新路径",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -31,7 +31,8 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "node test/run.mjs"
+    "test": "node test/run.mjs && node test/edge.mjs && node test/dryrun.mjs",
+    "check": "node tools/check.mjs && node test/run.mjs && node test/edge.mjs && node test/dryrun.mjs"
   },
   "repository": {
     "type": "git",

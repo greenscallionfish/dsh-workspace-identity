@@ -1,0 +1,198 @@
+/**
+ * Edge-case and failure-path tests for dsh-workspace-identity.
+ *
+ * These go beyond the happy path: multiple workspaces sharing a path, malformed
+ * registries, unwritable files, corrupted markers, unicode paths, idempotency.
+ *
+ *   node test/edge.mjs
+ */
+
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
+const normalize = (v) => String(v ?? '').replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+
+const root = join(tmpdir(), `dsh-wi-edge-${process.pid}`)
+const home = join(root, 'home')
+process.env.DSH_HOME = home
+
+const { heal, sweep, findRenamed, ensureMarker, repointRegistry, pruneRecords } = await import('../index.js')
+
+const results = []
+const check = (label, ok, detail = '') => results.push({ label, ok, detail: ok ? '' : String(detail) })
+
+const registryPath = join(home, 'storages', 'workspace.json')
+const recordsPath = join(home, 'workspace-identity', 'records.json')
+
+function reset() {
+  rmSync(root, { recursive: true, force: true })
+  mkdirSync(join(home, 'storages'), { recursive: true })
+}
+
+function writeRegistry(workspaces) {
+  writeFileSync(
+    registryPath,
+    JSON.stringify(
+      { unit: { name: 'workspace', version: 2 }, global: { initialized: true }, tables: { workspaces } },
+      null,
+      2,
+    ),
+  )
+}
+
+function record(path, sessionIds = [], title = 'ws') {
+  return { path, title, sessionIds, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }
+}
+
+const readState = () => JSON.parse(readFileSync(registryPath, 'utf8'))
+
+// ---------- 1. 多工作区：只改拥有该会话的那条 ----------
+reset()
+const wsA = join(root, 'wsA')
+const wsB = join(root, 'wsB')
+mkdirSync(wsA, { recursive: true })
+mkdirSync(wsB, { recursive: true })
+// 两条记录指向同一个旧路径；只有 A 拥有本会话
+writeRegistry({ A: record(wsA, ['session-1'], 'A'), B: record(wsA, ['session-2'], 'B') })
+repointRegistry(wsA, wsB, 'session-1')
+let state = readState()
+check('只改拥有该会话的工作区', state.tables.workspaces.A.path === wsB && state.tables.workspaces.A.path !== state.tables.workspaces.B.path, JSON.stringify({ a: state.tables.workspaces.A.path, b: state.tables.workspaces.B.path }))
+check('保留其他字段（title/sessionIds/createdAt）', state.tables.workspaces.A.title === 'A' && state.tables.workspaces.A.sessionIds[0] === 'session-1' && state.tables.workspaces.A.createdAt === '2026-01-01T00:00:00.000Z')
+
+// ---------- 2. 无匹配记录 ----------
+reset()
+mkdirSync(wsA, { recursive: true })
+writeRegistry({ A: record(join(root, 'somewhere-else'), ['session-1'], 'A') })
+const before = readFileSync(registryPath, 'utf8')
+check('无匹配记录时返回 false', repointRegistry(wsA, wsB, 'session-1') === false)
+check('无匹配记录时文件不变', readFileSync(registryPath, 'utf8') === before)
+
+// ---------- 3. 幂等：已是新路径 ----------
+reset()
+mkdirSync(wsB, { recursive: true })
+writeRegistry({ A: record(wsB, ['session-1'], 'A') })
+check('已指向新路径时返回 false', repointRegistry(wsA, wsB, 'session-1') === false)
+
+// ---------- 4. 反斜杠 / 正斜杠 / 大小写混用 ----------
+reset()
+mkdirSync(wsA, { recursive: true })
+writeRegistry({ A: record(wsA.replace(/\\/g, '/').toUpperCase(), ['session-1'], 'A') })
+const mixed = repointRegistry(wsA, wsB, 'session-1')
+check('路径分隔符与大小写不敏感', mixed === true)
+
+// ---------- 5. 中文路径 ----------
+reset()
+const cnOld = join(root, '中文目录')
+const cnNew = join(root, '中文目录-新')
+mkdirSync(cnOld, { recursive: true })
+writeRegistry({ A: record(cnOld, ['session-1'], 'A') })
+check('中文路径可重定向', repointRegistry(cnOld, cnNew, 'session-1') === true)
+check('中文路径写入正确', readState().tables.workspaces.A.path === cnNew)
+
+// ---------- 6. 注册表损坏 / 结构不符 ----------
+reset()
+writeFileSync(registryPath, '{ not json')
+check('损坏 JSON 不抛异常', (() => { try { return repointRegistry(wsA, wsB, 's') === false } catch { return false } })())
+writeRegistry({ A: record(wsA, [], 'A') })
+const goodFile = readFileSync(registryPath, 'utf8')
+writeFileSync(registryPath, JSON.stringify({ unit: {} }))
+check('缺少 tables 时拒绝写入', repointRegistry(wsA, wsB, 's') === false)
+writeFileSync(registryPath, goodFile)
+
+// ---------- 7. 备份文件 ----------
+reset()
+mkdirSync(wsA, { recursive: true })
+writeRegistry({ A: record(wsA, ['session-1'], 'A') })
+repointRegistry(wsA, wsB, 'session-1')
+check('写入后生成 .bak', existsSync(`${registryPath}.bak`))
+check('.bak 是合法 JSON', (() => { try { JSON.parse(readFileSync(`${registryPath}.bak`, 'utf8')); return true } catch { return false } })())
+check('没有残留 .tmp 文件', readdirSync(join(home, 'storages')).every((f) => !f.endsWith('.tmp')))
+
+// ---------- 8. 只读目录：写入失败要干净退出 ----------
+reset()
+mkdirSync(wsA, { recursive: true })
+writeRegistry({ A: record(wsA, ['session-1'], 'A') })
+const storagesDir = join(home, 'storages')
+let readOnlyResult = true
+if (process.platform !== 'win32') {
+  // chmod on Windows does not block directory writes, so this case is POSIX-only.
+  chmodSync(storagesDir, 0o555)
+  readOnlyResult = repointRegistry(wsA, wsB, 'session-1')
+  chmodSync(storagesDir, 0o755)
+  check('只读目录下返回 false 而不抛', readOnlyResult === false)
+  check('只读目录下无残留 .tmp', readdirSync(storagesDir).every((f) => !f.endsWith('.tmp')))
+} else {
+  check('只读目录用例（Windows 跳过）', true, '')
+  check('只读目录残留检查（Windows 跳过）', readdirSync(storagesDir).every((f) => !f.endsWith('.tmp')))
+}
+
+// ---------- 9. 损坏的身份标记不被误认 ----------
+reset()
+const badMarker = join(root, 'bad-marker')
+mkdirSync(badMarker, { recursive: true })
+writeFileSync(join(badMarker, '.dsh-workspace-id'), '')
+check('空标记文件不被误认', findRenamed(root, 'some-uuid') === null)
+check('ensureMarker 修复空标记', /^[0-9a-f-]{36}$/.test(ensureMarker(badMarker)))
+
+// ---------- 10. heal 的失败路径 ----------
+reset()
+const ctxThrowing = { workingDirectory: { get: () => { throw new Error('no session') }, set: () => {} } }
+check('get 抛错时 heal 返回 null', (await heal(ctxThrowing, { session: { id: 's' } })) === null)
+check('无 session 时 heal 返回 null', (await heal({ workingDirectory: { get: () => wsA } }, {})) === null)
+const ctxNoAgents = { workingDirectory: { get: () => wsA }, agents: { list: () => { throw new Error('boom') } } }
+check('agents.list 抛错时 sweep 返回空数组', (await sweep(ctxNoAgents)).length === 0)
+
+// ---------- 11. repointRegistry 关闭时不写注册表 ----------
+reset()
+mkdirSync(join(root, 'wsX'), { recursive: true })
+writeRegistry({ A: record(join(root, 'wsX'), ['session-1'], 'A') })
+const wsX = join(root, 'wsX')
+let current = wsX
+const setCalls = []
+const ctx = {
+  workingDirectory: { get: () => current, set: (_a, p) => { setCalls.push(p); current = p } },
+  agents: { list: () => [] },
+}
+const id = ensureMarker(wsX)
+mkdirSync(join(home, 'workspace-identity'), { recursive: true })
+writeFileSync(recordsPath, JSON.stringify({ [wsX]: id }, null, 2))
+renameSync(wsX, `${wsX}_renamed`)
+const quietHeal = await heal(ctx, { session: { id: 'session-1' } }, { repoint: false })
+check('repoint:false 时仍然修复 cwd', quietHeal?.to === `${wsX}_renamed`)
+check('repoint:false 时不改注册表', readState().tables.workspaces.A.path === wsX)
+
+// ---------- 12. 记录上限 ----------
+reset()
+mkdirSync(join(home, 'workspace-identity'), { recursive: true })
+const many = {}
+mkdirSync(join(root, 'lim'), { recursive: true })
+for (let i = 0; i < 620; i++) many[join(root, 'lim', `p${i}`)] = 'x'
+many[join(root, 'lim')] = 'keep'
+writeFileSync(recordsPath, JSON.stringify(many))
+pruneRecords()
+const after = JSON.parse(readFileSync(recordsPath, 'utf8'))
+check('清理后只保留存在的目录', Object.keys(after).every((p) => existsSync(p)), Object.keys(after).length)
+check('存在的目录被保留', Object.keys(after).includes(join(root, 'lim')))
+
+// ---------- 13. sweep 性能（全为有效目录时不做写操作） ----------
+reset()
+mkdirSync(join(root, 'perf'), { recursive: true })
+writeRegistry({ A: record(join(root, 'perf'), ['s0'], 'perf') })
+const registryBefore = readFileSync(registryPath, 'utf8')
+let fakeCwd = join(root, 'perf')
+const perfCtx = {
+  workingDirectory: { get: () => fakeCwd, set: () => {} },
+  agents: { list: () => Array.from({ length: 50 }, (_, i) => ({ session: { id: `s${i}` } })) },
+}
+const t0 = Date.now()
+const perfOut = await sweep(perfCtx)
+const elapsed = Date.now() - t0
+check('50 个会话的 sweep < 500ms', elapsed < 500, `${elapsed}ms`)
+check('无失效目录时不做修复', perfOut.length === 0)
+
+const passed = results.filter((r) => r.ok).length
+for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)
+console.log(`\n${passed}/${results.length} 通过`)
+rmSync(root, { recursive: true, force: true })
+process.exitCode = passed === results.length ? 0 : 1
