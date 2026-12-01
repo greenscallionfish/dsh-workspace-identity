@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "0.5.3",
-  "description": "工作区改名自愈 + 链接体检：插件装在工作区内会被提前告警（改名的真正雷区）",
+  "version": "0.6.0",
+  "description": "工作区改名后自愈：在线重写注册表 + 旧路径联接（运行中会话也可用）+ 身份标记",
   "type": "module",
   "main": "index.js",
   "exports": {

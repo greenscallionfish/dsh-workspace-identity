@@ -356,6 +356,33 @@ const decoy = join(root, 'b2', 'ws')
 mkdirSync(decoy, { recursive: true })
 check('无标记的同名目录不误认', findRenamed(moveOld, moveId, 2) === moveNew)
 
+// ---------- 18. 旧路径联接（让运行中的会话继续可用） ----------
+reset()
+const jOld = join(root, 'j-old')
+const jNew = join(root, 'j-new')
+mkdirSync(jOld, { recursive: true })
+writeFileSync(join(jOld, 'data.txt'), 'payload')
+const jId = ensureMarker(jOld)
+mkdirSync(join(home, 'workspace-identity'), { recursive: true })
+writeFileSync(recordsPath, JSON.stringify({ [jOld]: jId }, null, 2))
+writeRegistry({ W: record(jOld, ['s1'], 'W') })
+renameSync(jOld, jNew)
+
+const jctx = {
+  workingDirectory: { get: () => jOld, set: () => {} },
+  agents: { list: () => [] },
+}
+const jResult = await sweepRegistry(jctx, { depth: 2 })
+if (process.platform === 'win32') {
+  check('改名后在旧路径建立了联接', existsSync(jOld), 'exists=' + existsSync(jOld))
+  check('通过旧路径仍能读到文件', (() => {
+    try { return readFileSync(join(jOld, 'data.txt'), 'utf8') === 'payload' } catch { return false }
+  })())
+  check('结果标记了 junction', jResult[0]?.junction === true, JSON.stringify(jResult[0]))
+} else {
+  check('非 Windows 不建联接（跳过）', jResult[0]?.junction === false, String(jResult[0]?.junction))
+}
+
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)
 console.log(`\n${passed}/${results.length} 通过`)

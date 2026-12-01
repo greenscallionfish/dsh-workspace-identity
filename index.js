@@ -18,7 +18,7 @@
  * It does NOT rewrite session log headers — that is `dsh-workspace-mover`'s job.
  */
 
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -246,7 +246,7 @@ export function repointRegistry(oldPath, newPath, sessionId = null) {
  * Repair one agent's working directory.
  * @returns {Promise<{from: string, to: string, registry: boolean} | null>}
  */
-export async function heal(ctx, agent, { depth = 2, repoint = true } = {}) {
+export async function heal(ctx, agent, { depth = 2, repoint = true, junction = true } = {}) {
   const session = agent?.session
   if (!session) return null
 
@@ -293,7 +293,11 @@ export async function heal(ctx, agent, { depth = 2, repoint = true } = {}) {
     }
   }
 
-  return { from: cwd, to: found, registry }
+  // Keep the old path resolvable so the sandbox root (session header cwd) still works
+  // for the session that is running right now.
+  const linked = junction ? ensureOldPathJunction(cwd, found) : false
+
+  return { from: cwd, to: found, registry, junction: linked }
 }
 
 /**
@@ -417,6 +421,31 @@ export function auditLinks(ctx = null) {
 }
 
 /**
+ * Keep the OLD path resolvable by planting a directory junction that points at the new
+ * location.
+ *
+ * Why this matters: the file sandbox derives its root from the session's **log header**
+ * cwd (`session.header.cwd`), which cannot be rewritten while the session is running.
+ * So after a rename the running session still resolves the old path — and every shell
+ * or write call fails with ENOENT. A junction makes the old path resolve again, so the
+ * running session keeps working without touching its header.
+ *
+ * Windows-only (junctions); returns true when a link now exists at the old path.
+ */
+export function ensureOldPathJunction(oldPath, newPath) {
+  if (process.platform !== 'win32') return false
+  if (normalize(oldPath) === normalize(newPath)) return false
+  if (existsSync(oldPath)) return false // something already lives there; never overwrite
+  if (!existsSync(newPath)) return false
+  try {
+    symlinkSync(newPath, oldPath, 'junction')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * Repair the workspace registry itself — no live session required.
  *
  * Prefers the live registry write (`entity.mutate`) so the sidebar and sandbox follow
@@ -425,7 +454,7 @@ export function auditLinks(ctx = null) {
  *
  * @returns {Promise<Array<{id: string, title: string, from: string, to: string, live: boolean}>>}
  */
-export async function sweepRegistry(ctx = null, { depth = 2, mark = true } = {}) {
+export async function sweepRegistry(ctx = null, { depth = 2, mark = true, junction = true } = {}) {
   const file = registryFile()
   let state
   try {
@@ -488,7 +517,8 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true } = {})
     if (fileRecord && typeof fileRecord.path === 'string' && existsSync(fileRecord.path)) {
       if (normalize(fileRecord.path) !== normalize(path)) {
         const live = await repointLive(ctx, id, fileRecord.path)
-        repaired.push({ id, title: entry.title ?? '', from: path, to: fileRecord.path, live })
+        const linked = junction ? ensureOldPathJunction(path, fileRecord.path) : false
+        repaired.push({ id, title: entry.title ?? '', from: path, to: fileRecord.path, live, junction: linked })
       }
       continue
     }
@@ -502,10 +532,11 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true } = {})
 
     const liveId = findLiveWorkspaceId(ctx, path) ?? id
     const live = await repointLive(ctx, liveId, found)
+    const linked = junction ? ensureOldPathJunction(path, found) : false
 
     records[found] = uuid
     recordsChanged = true
-    repaired.push({ id: liveId, title: entry.title ?? '', from: path, to: found, live })
+    repaired.push({ id: liveId, title: entry.title ?? '', from: path, to: found, live, junction: linked })
 
     if (!live) {
       const record = fileWorkspaces[id]
@@ -534,7 +565,7 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true } = {})
 }
 
 /** One polling pass over every live agent. */
-export async function sweep(ctx, { depth = 2, repoint = true } = {}) {
+export async function sweep(ctx, { depth = 2, repoint = true, junction = true } = {}) {
   let agents = []
   try {
     agents = ctx.agents?.list?.() ?? []
@@ -545,7 +576,7 @@ export async function sweep(ctx, { depth = 2, repoint = true } = {}) {
   const repaired = []
   for (const agent of agents) {
     try {
-      const result = await heal(ctx, agent, { depth, repoint })
+      const result = await heal(ctx, agent, { depth, repoint, junction })
       if (result) repaired.push({ session: agent.session?.id, ...result })
     } catch {
       /* one bad agent must not stop the sweep */
@@ -557,6 +588,7 @@ export async function sweep(ctx, { depth = 2, repoint = true } = {}) {
 export function apply(ctx, config = {}) {
   const depth = Number(config.searchDepth ?? 2)
   const repoint = config.repointRegistry !== false
+  const junction = config.createJunction !== false
   const intervalMs = Math.max(500, Number(config.pollIntervalMs ?? 2000))
   const warned = new Set()
   const warnOnce = (message) => {
@@ -583,11 +615,12 @@ export function apply(ctx, config = {}) {
     // nothing was open — the case live-agent polling cannot see).
     const repairRegistry = async () => {
       try {
-        const repaired = await sweepRegistry(ctx, { depth, mark: config.markAllWorkspaces !== false })
+        const repaired = await sweepRegistry(ctx, { depth, mark: config.markAllWorkspaces !== false, junction })
         for (const item of repaired) {
           ctx.logger?.info?.(
             `workspace-identity: 工作区已改名 ${item.from} → ${item.to}` +
-              (item.live ? '（已在线更新注册表，无需重启）' : '（已写入注册表文件，重启后生效）'),
+              (item.live ? '（已在线更新注册表，无需重启）' : '（已写入注册表文件，重启后生效）') +
+              (item.junction ? '（旧路径已建联接，运行中会话也可用）' : ''),
           )
         }
         return repaired.length
@@ -643,7 +676,7 @@ export function apply(ctx, config = {}) {
         await repairRegistry()
         checkLinks()
 
-        const repaired = await sweep(ctx, { depth, repoint })
+        const repaired = await sweep(ctx, { depth, repoint, junction })
         for (const item of repaired) {
           ctx.logger?.info?.(
             `workspace-identity: 工作区已改名 ${item.from} → ${item.to}` +
