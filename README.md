@@ -8,6 +8,8 @@
 > 在资源管理器里改掉工作区文件夹的名字之后，DSH 还能继续正常工作。
 > 注册表在线更新，会话自动跟随、自动归类 —— 你只需要在改完后重启一次。
 
+![dsh-workspace-identity](docs/assets/hero.svg)
+
 ---
 
 ## 目录
@@ -72,6 +74,8 @@ dsh plugin --profile desktop add link:D:/dsh-plugins/dsh-workspace-identity
 
 ## 工作原理
 
+![修复链路](docs/assets/flow.svg)
+
 ```text
 文件夹改名
    │
@@ -91,15 +95,15 @@ dsh plugin --profile desktop add link:D:/dsh-plugins/dsh-workspace-identity
 
 三个关键实现细节：
 
-**身份标记**　每个已注册工作区根部写入 `.dsh-workspace-id`（一行 UUID）。
+🔖 **身份标记**　每个已注册工作区根部写入 `.dsh-workspace-id`（一行 UUID）。
 改名后目录名变了，但 UUID 不变，据此可以确定「哪个新目录是原来那个」，
 而不依赖名字相似度。可用 `markAllWorkspaces: false` 关闭。
 
-**字节级日志迁移**　会话日志是 zstd 帧流，第一帧是一行 JSON header。
+🧬 **字节级日志迁移**　会话日志是 zstd 帧流，第一帧是一行 JSON header。
 迁移时只重新压缩首帧，其余帧原样拼接，因此 **事件历史零改动**。
 迁移前备份，迁移后回读校验，任何一步不符就回退并保留原文件。
 
-**活动会话守卫**　正在运行的会话绝不被改写。启动瞬间没有 agent 存在，
+🛡 **活动会话守卫**　正在运行的会话绝不被改写。启动瞬间没有 agent 存在，
 因此启动修复天然安全；插件热重载时也会正确跳过。
 
 ## 配置
@@ -133,26 +137,26 @@ mover 的批量面板仍然是最快的路径。
 
 ## 已知边界
 
-- **改名瞬间不重启**：运行中的会话其沙箱根仍指向旧路径。在 `workspace-write` 模式下
+- ⏱ **改名瞬间不重启**：运行中的会话其沙箱根仍指向旧路径。在 `workspace-write` 模式下
   文件工具会失败（`danger-full-access` 不受影响）；重启后彻底干净。
-- **没有身份标记的目录**：无法安全识别，保持原样，不做猜测。
+- 🏷 **没有身份标记的目录**：无法安全识别，保持原样，不做猜测。
   如果在安装本插件**之前**改的名，需要先让插件为它建立标记。
-- **跨盘符移动**：`C:` → `D:` 这类移动不满足「同级/邻层扫描」的前提，
+- 💽 **跨盘符移动**：`C:` → `D:` 这类移动不满足「同级/邻层扫描」的前提，
   需要借助 `dsh-workspace-mover`。
-- `.dsh-workspace-id` 会被写入工作区根部，建议加入项目 `.gitignore`。
-- 迁移会留下 `.before-repair.bak` 备份（与日志同尺寸），确认无误后可删除。
+- 📄 `.dsh-workspace-id` 会被写入工作区根部，建议加入项目 `.gitignore`。
+- 🗂 迁移会留下 `.before-repair.bak` 备份（与日志同尺寸），确认无误后可删除。
 
 ## 常见问题
 
 <details>
-<summary><b>改名之后，当前对话还能继续吗？</b></summary>
+<summary><b>❓ 改名之后，当前对话还能继续吗？</b></summary>
 
 能。会话的工作目录会在 2 秒内切到新位置，模型可以继续读文件、继续对话。
 受影响的只有「沙箱根目录」这一项，它需要重启后才会指向新路径。
 </details>
 
 <details>
-<summary><b>为什么不能连沙箱根目录一起热更新？</b></summary>
+<summary><b>🧊 为什么不能连沙箱根目录一起热更新？</b></summary>
 
 沙箱根取自会话日志里的 `header.cwd`，而这个 header 是**冻结对象**，
 且会话运行期间宿主持有该文件的写入句柄。安全改写的唯一时机是启动阶段 ——
@@ -160,7 +164,7 @@ mover 的批量面板仍然是最快的路径。
 </details>
 
 <details>
-<summary><b>侧边栏显示「未分类」怎么恢复？</b></summary>
+<summary><b>🧩 侧边栏显示「未分类」怎么恢复？</b></summary>
 
 重启一次即可，插件会自动调用官方 `attachSession()` 把会话挂回工作区，
 不需要手动点「会话修复」。若仍有异常，检查
@@ -168,7 +172,7 @@ mover 的批量面板仍然是最快的路径。
 </details>
 
 <details>
-<summary><b>插件突然显示「异常 / 包不可用」怎么办？</b></summary>
+<summary><b>🚑 插件突然显示「异常 / 包不可用」怎么办？</b></summary>
 
 几乎都是同一个原因：插件用 `link:` 装在了某个被改名的工作区里。
 把插件目录移到工作区之外后重新 `link:` 安装即可。本插件的链接体检会在启动时
