@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/badge/version-0.9.1-blue.svg)](https://github.com/greenscallionfish/dsh-workspace-identity/releases)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
-[![tests](https://img.shields.io/badge/tests-104%20passing-brightgreen.svg)]()
+[![tests](https://img.shields.io/badge/tests-108%20passing-brightgreen.svg)]()
 
 > 在资源管理器里改掉工作区文件夹的名字之后，DSH 还能继续正常工作。
 > 注册表在线更新，会话自动跟随、自动归类 —— 你只需要在改完后重启一次。
@@ -188,7 +188,7 @@ npm run check      # 文档防乱码 + 全部测试
 | 套件 | 断言数 | 覆盖 |
 | --- | --- | --- |
 | `test/run.mjs` | 25 | 标记写入、改名找回、注册表重定向、幂等、清理 |
-| `test/edge.mjs` | 56 | 边界与失败路径、链接体检、影子副本、会话重新归属 |
+| `test/edge.mjs` | 60 | 边界与失败路径、链接体检、影子副本、会话重新归属、标记作用域 |
 | `test/crash.mjs` | 6 | 未注入服务不抛错（启动崩溃回归） |
 | `test/migrate.mjs` | 10 | 首帧改写、后续帧字节保留、备份、坏输入降级 |
 | `test/dryrun.mjs` | 7 | 真实 `workspace.json` 副本干跑 |
