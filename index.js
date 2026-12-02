@@ -357,7 +357,11 @@ export async function heal(ctx, agent, { depth = 2, repoint = true, junction = f
   if (!cwd) return null
 
   if (existsSync(cwd)) {
+    // Only workspaces DSH actually registered get an identity marker. Marking every
+    // directory a session happens to run in plants orphan markers that keep otherwise
+    // empty folders (and their records) alive forever.
     try {
+      if (!registeredPaths(ctx).has(normalize(cwd))) return null
       const id = ensureMarker(cwd)
       const records = readRecords()
       if (records[cwd] !== id) {

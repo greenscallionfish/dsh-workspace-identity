@@ -433,6 +433,36 @@ const clsCtx2 = {
 }
 check('已归属时不重复写入', (await classifySessions(clsCtx2)).length === 0)
 
+// ---------- 20. heal 只给「已注册工作区」打身份标记 ----------
+reset()
+const unregistered = join(root, "not-a-workspace")
+mkdirSync(unregistered, { recursive: true })
+
+const makeHealCtx = (isRegistered) => ({
+  workingDirectory: { get: () => unregistered, set: () => {} },
+  agents: { list: () => [] },
+  workspaceRegistry: {
+    list: () => (isRegistered ? [{ id: "W", path: unregistered, record: { path: unregistered, sessionIds: [] } }] : []),
+    get: () => undefined,
+  },
+})
+const fakeAgent = { session: { id: "sess-marker" } }
+const readRecordsSafe = () => {
+  try {
+    return JSON.parse(readFileSync(recordsPath, "utf8"))
+  } catch {
+    return {}
+  }
+}
+
+await heal(makeHealCtx(false), fakeAgent, {})
+check("未注册目录不写身份标记", !existsSync(join(unregistered, ".dsh-workspace-id")))
+check("未注册目录不进记录表", !Object.keys(readRecordsSafe()).some((k) => k === unregistered))
+
+await heal(makeHealCtx(true), fakeAgent, {})
+check("已注册目录照常写标记", existsSync(join(unregistered, ".dsh-workspace-id")))
+check("已注册目录进入记录表", Object.keys(readRecordsSafe()).some((k) => k === unregistered))
+
 const passed = results.filter((r) => r.ok).length
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}${r.detail ? `  (${r.detail})` : ''}`)
 console.log(`\n${passed}/${results.length} 通过`)
