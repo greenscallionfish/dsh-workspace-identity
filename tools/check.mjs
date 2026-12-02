@@ -42,6 +42,16 @@ try {
   problems.push('index.js: 语法错误')
 }
 
+// README 的版本徽章必须跟 package.json 一致：发版时最容易忘的就是这一处。
+const pkgVersion = JSON.parse(readFileSync('package.json', 'utf8')).version
+const readme = readFileSync('README.md', 'utf8')
+const badgeVersion = /version-(\d+\.\d+\.\d+)-/.exec(readme)?.[1]
+if (!badgeVersion) {
+  problems.push('README.md: 未找到 version 徽章')
+} else if (badgeVersion !== pkgVersion) {
+  problems.push(`README.md: 版本徽章 ${badgeVersion} 与 package.json ${pkgVersion} 不一致`)
+}
+
 if (problems.length) {
   console.error('检查未通过：')
   for (const problem of problems) console.error(`  - ${problem}`)
@@ -49,3 +59,4 @@ if (problems.length) {
 }
 
 console.log(`✓ 文档与语法检查通过（${TEXT_FILES.length} 个文件）`)
+console.log(`✓ 版本一致性：README 徽章 = package.json = ${pkgVersion}`)
