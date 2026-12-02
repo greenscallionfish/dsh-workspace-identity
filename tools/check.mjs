@@ -52,6 +52,13 @@ if (!badgeVersion) {
   problems.push(`README.md: 版本徽章 ${badgeVersion} 与 package.json ${pkgVersion} 不一致`)
 }
 
+// CHANGELOG 必须有当前版本条目，避免发版后更新记录停在旧版本。
+const changelog = readFileSync('CHANGELOG.md', 'utf8')
+const versionHeading = new RegExp(`^## \\[${pkgVersion.replace(/\./g, '\\.')}\\]`, 'm')
+if (!versionHeading.test(changelog)) {
+  problems.push(`CHANGELOG.md: 缺少 ${pkgVersion} 的条目`)
+}
+
 if (problems.length) {
   console.error('检查未通过：')
   for (const problem of problems) console.error(`  - ${problem}`)
