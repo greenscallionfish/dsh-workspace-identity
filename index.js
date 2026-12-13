@@ -23,7 +23,7 @@ import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
-import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { createRequire } from 'node:module'
 
 export const name = 'workspace-identity'
 // 不声明必需服务：缺少任何一项时插件仍要加载，并在 probeCapabilities() 里报出降级项。
@@ -96,7 +96,11 @@ function readStoredHeader(logPath) {
   }
   let text
   try {
-    text = buf.length >= 4 && buf.readUInt32LE(0) === 0xfd2fb528 ? zstdDecompressSync(buf).toString('utf8') : buf.toString('utf8')
+    const { zstdDecompressSync: inflate } = zlib()
+    text =
+      buf.length >= 4 && buf.readUInt32LE(0) === 0xfd2fb528 && typeof inflate === 'function'
+        ? inflate(buf).toString('utf8')
+        : buf.toString('utf8')
   } catch {
     return null
   }
@@ -182,6 +186,21 @@ export function probeCapabilities(ctx) {
   expect('workspaceRegistry', service(ctx, 'workspaceRegistry'), ['list']);
   expect('sessionPersistence', service(ctx, 'sessionPersistence'), ['readStoredLog', 'resolveCurrentLog']);
   return { ok: missing.length === 0, missing };
+}
+
+/**
+ * zstd 只在真正迁移日志时才需要，而且是 Node 22.15+ 才有的 API。
+ * 顶层 import 会让"宿主 Node 版本较低"直接变成加载失败，因此改为惰性读取。
+ */
+let zstdModule = null;
+function zlib() {
+  if (zstdModule) return zstdModule;
+  try {
+    zstdModule = createRequire(import.meta.url)('node:zlib');
+  } catch {
+    zstdModule = {};
+  }
+  return zstdModule;
 }
 
 function readRecords() {
@@ -659,10 +678,14 @@ export function rewriteHeaderCwd(buffer, nextCwd) {
   const frames = scanZstdFrames(buffer)
   if (!frames.length) throw new Error('empty session artifact')
   const [s, e] = frames[0]
+  const { zstdDecompressSync } = zlib()
+  if (typeof zstdDecompressSync !== 'function') throw new Error('当前 Node 不支持 zstd（需要 22.15+）')
   const text = zstdDecompressSync(buffer.subarray(s, e)).toString('utf8')
   if (!text.endsWith('\n') || text.indexOf('\n') !== text.length - 1) throw new Error('frame 0 is not one header line')
   const header = JSON.parse(text)
   header.cwd = nextCwd
+  const { zstdCompressSync, constants } = zlib()
+  if (typeof zstdCompressSync !== 'function') throw new Error('当前 Node 不支持 zstd（需要 22.15+）')
   const frame = zstdCompressSync(Buffer.from(JSON.stringify(header) + '\n', 'utf8'), {
     params: { [constants.ZSTD_c_checksumFlag]: 1 },
   })

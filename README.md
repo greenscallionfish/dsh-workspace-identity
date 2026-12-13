@@ -1,6 +1,6 @@
 # dsh-workspace-identity
 
-[![version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/greenscallionfish/dsh-workspace-identity/releases)
+[![version](https://img.shields.io/badge/version-1.0.1-blue.svg)](https://github.com/greenscallionfish/dsh-workspace-identity/releases)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
 [![tests](https://img.shields.io/badge/tests-108%20passing-brightgreen.svg)]()

@@ -1,5 +1,19 @@
 # 更新记录
 
+## [1.0.1] — 2026-12-13
+
+### Fixed
+
+- **zlib 改为惰性加载**：插件以前在模块顶层 `import { zstdCompressSync } from 'node:zlib'`。
+  zstd 是 Node 22.15+ 才有的 API，若宿主用的是更老的 Node，**import 阶段就会抛错**，
+  而这会直接变成宿主加载失败。现在改用 `createRequire` 在真正迁移日志时才读取词表，
+  拿不到就抛出一条可读错误，由 `migrateSessionLog` 捕获记为「跳过」——插件照常运行。
+
+### Verified
+
+- `test/migrate.mjs` 10/10、`test/compat.mjs` 19/19、`npm run check` 退出码 0。
+- 插件在 DSH 0.3.0-rc.1 上已启用并实际执行了启动扫描（`reconcile-report.json` 被写入）。
+
 ## [1.0.0] — 2026-12-13
 
 ### Changed — 版本兼容策略（针对 DSH 0.3.0-rc.1 无法加载的问题）
