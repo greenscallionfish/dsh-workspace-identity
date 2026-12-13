@@ -1,5 +1,7 @@
 # dsh-workspace-identity
 
+[简体中文](./README.md) · [English](./README.en.md)
+
 [![version](https://img.shields.io/badge/version-1.1.0-blue.svg)](https://github.com/greenscallionfish/dsh-workspace-identity/releases)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
@@ -7,6 +9,8 @@
 
 > 在资源管理器里改掉工作区文件夹的名字之后，DSH 还能继续正常工作。
 > 注册表在线更新，会话自动跟随、自动归类 —— 你只需要在改完后重启一次。
+
+**一句话：工作区改名后，插件自动修复路径与会话归属；你只需重启 DSH 一次。**
 
 ![dsh-workspace-identity](docs/assets/hero.svg)
 
