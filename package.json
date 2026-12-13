@@ -10,6 +10,7 @@
   "files": [
     "index.js",
     "cordis.patch.yml",
+    "docs/assets",
     "README.md",
     "README.en.md",
     "CHANGELOG.md",

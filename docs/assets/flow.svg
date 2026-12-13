@@ -17,11 +17,11 @@
 
   <g font-family="Inter, 'Segoe UI', system-ui, -apple-system, Arial, sans-serif">
     <!-- 标题 -->
-    <text x="40" y="52" fill="#F8FAFC" font-size="19" font-weight="700">Two repair paths after a rename</text>
+    <text x="40" y="52" fill="#F8FAFC" font-size="19" font-weight="700">工作区改名后的两条自动修复链路</text>
     <text x="40" y="76" fill="#64748B" font-size="13">运行期自动修复（秒级） · 启动期持久修复（一次性）</text>
 
     <!-- 泳道 A -->
-    <text x="40" y="124" fill="#67E8F9" font-size="12.5" font-weight="700" letter-spacing="1">A · RUNTIME</text>
+    <text x="40" y="124" fill="#67E8F9" font-size="12.5" font-weight="700">A · 运行时自动修复</text>
     <line x1="40" y1="136" x2="1060" y2="136" stroke="#16283C" stroke-width="1"/>
 
     <g font-size="12.5">
@@ -52,7 +52,7 @@
       <text x="888" y="203" fill="#4FA9BF" text-anchor="middle" font-family="ui-monospace, Menlo, monospace">workingDirectory.set() · entity.mutate()</text>
 
       <!-- 泳道 B -->
-      <text x="40" y="286" fill="#67E8F9" font-size="12.5" font-weight="700" letter-spacing="1">B · NEXT START</text>
+    <text x="40" y="286" fill="#67E8F9" font-size="12.5" font-weight="700">B · 下次启动时迁移</text>
       <line x1="40" y1="298" x2="1060" y2="298" stroke="#16283C" stroke-width="1"/>
 
       <rect x="40" y="320" width="176" height="60" rx="10" fill="#111C2E" stroke="#24405A"/>
