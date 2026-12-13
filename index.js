@@ -203,6 +203,18 @@ function zlib() {
   return zstdModule;
 }
 
+/** 结构不认识的告警只打一次，避免轮询刷屏。 */
+const shapeWarned = new Set();
+function warnShape(ctx, message) {
+  if (shapeWarned.has(message)) return;
+  shapeWarned.add(message);
+  try {
+    ctx?.logger?.warn?.(`workspace-identity: ${message}`);
+  } catch {
+    /* 告警本身不能抛 */
+  }
+}
+
 function readRecords() {
   try {
     const parsed = JSON.parse(readFileSync(recordFile(), 'utf8'))
@@ -883,12 +895,23 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true, juncti
   let state
   try {
     state = JSON.parse(readFileSync(file, 'utf8'))
-  } catch {
+  } catch (error) {
+    warnShape(
+      ctx,
+      `读不出 workspace.json（${String(error?.message ?? error)}）——工作区自愈已暂停，请检查文件权限或格式`,
+    )
     return []
   }
 
   const fileWorkspaces = state?.tables?.workspaces
-  if (!fileWorkspaces || typeof fileWorkspaces !== 'object') return []
+  if (!fileWorkspaces || typeof fileWorkspaces !== 'object') {
+    // 结构不认识 = 可能 DSH 改了存储格式。绝不能静默失效。
+    warnShape(
+      ctx,
+      'workspace.json 里没有 tables.workspaces（DSH 可能改了存储格式）——自动改名修复已停用，其余功能不受影响',
+    )
+    return []
+  }
 
   // The live registry is the source of truth: it can disagree with the file (the host
   // loaded it at boot and may still hold an old path we already rewrote on disk).

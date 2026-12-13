@@ -121,6 +121,43 @@ try {
 }
 check("apply() 在空上下文下不抛错", applyError === null, applyError?.message);
 
+/* ── 结构不认识时必须告警，而不是静默失效 ── */
+{
+  const os = await import("node:os");
+  const fsx = await import("node:fs");
+  const path = await import("node:path");
+  const home = fsx.mkdtempSync(path.join(os.tmpdir(), "wi-shape-"));
+  process.env.DSH_HOME = home;
+  const dir = path.join(home, "storages");
+  fsx.mkdirSync(dir, { recursive: true });
+  // 一个「结构变了」的注册表：没有 tables.workspaces
+  fsx.writeFileSync(path.join(dir, "workspace.json"), JSON.stringify({ schema: 99, data: {} }), "utf8");
+
+  const warnings = [];
+  const shapeCtx = { logger: { warn: (m) => warnings.push(m), info() {} } };
+  let shapeError = null;
+  let swept = null;
+  try {
+    swept = await mod.sweepRegistry(shapeCtx, { depth: 1 });
+  } catch (error) {
+    shapeError = error;
+  }
+  check("结构不认识时不抛错", shapeError === null, shapeError?.message);
+  check("结构不认识时不动注册表（返回空）", Array.isArray(swept) && swept.length === 0);
+  check(
+    "结构不认识时给出告警",
+    warnings.some((w) => String(w).includes("存储格式")),
+    JSON.stringify(warnings),
+  );
+
+  // 第二次调用不应重复刷屏
+  const before = warnings.length;
+  await mod.sweepRegistry(shapeCtx, { depth: 1 });
+  check("同类告警只打一次", warnings.length === before, `${before} → ${warnings.length}`);
+
+  fsx.rmSync(home, { recursive: true, force: true });
+}
+
 const passed = results.filter((r) => r.ok).length;
 for (const r of results) console.log(`${r.ok ? "PASS" : "FAIL"}  ${r.label}${r.detail ? `  (${r.detail})` : ""}`);
 console.log(`\n${passed}/${results.length} 通过`);

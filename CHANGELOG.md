@@ -1,5 +1,21 @@
 # 更新记录
 
+## [1.0.2] — 2026-12-13
+
+### Fixed
+
+- **结构变化不再静默失效**：以前 `workspace.json` 里没有 `tables.workspaces` 时，`sweepRegistry`
+  直接 `return []`——插件加载正常、什么都不做、**一句提示都没有**。这是最难排查的一类故障。
+  现在会打一条告警：「workspace.json 里没有 tables.workspaces（DSH 可能改了存储格式）——
+  自动改名修复已停用，其余功能不受影响」。
+- 读不出 `workspace.json`（权限或 JSON 损坏）同样告警，不再静默暂停。
+- 告警做模块级去重，每 2 秒一次的轮询不会刷屏。
+
+### Verified
+
+- `test/compat.mjs` 扩到 23 项：结构不认识时不抛错、不改动注册表、给出告警、同类告警只打一次。
+- 全套检查（`npm run check`）退出码 0，identity 共 131 项断言。
+
 ## [1.0.1] — 2026-12-13
 
 ### Fixed

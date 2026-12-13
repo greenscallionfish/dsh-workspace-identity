@@ -1,6 +1,6 @@
 {
   "name": "dsh-workspace-identity",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "工作区改名自愈：在线重写注册表、会话自动归类、启动迁移会话头；单向下界声明，不因 DSH 升版本被停用",
   "type": "module",
   "main": "index.js",
