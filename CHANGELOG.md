@@ -1,5 +1,24 @@
 # 更新记录
 
+## [1.1.0] — 2026-12-13
+
+### Added
+
+- **`workspace_identity_status` 只读工具**：DSH 升级后，用户可以让 agent 直接调用它，
+  得到一句话结论（正常 / 降级）以及缺失的接口清单、记录数与文件路径。
+  以前降级告警只写进宿主日志，**普通用户在界面里看不到**——这是最实际的一个可用性缺口。
+- 告警文案改为指路：降级时提示「可让 agent 调用 workspace_identity_status 查看详情」。
+
+### Changed
+
+- `defineTool` 通过 `@deepseek-ai/dsh-tools` 动态解析，找不到就跳过工具注册（不影响其它功能）；
+  注册失败只记一次警告。
+
+### Verified
+
+- `test/compat.mjs` 扩到 32 项：状态对象字段、缺接口时 degraded=true、工具注册成功/失败路径、
+  处理器返回值。全套 identity 断言 140 项。
+
 ## [1.0.2] — 2026-12-13
 
 ### Fixed

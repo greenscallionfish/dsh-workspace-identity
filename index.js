@@ -21,7 +21,7 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 
@@ -212,6 +212,105 @@ function warnShape(ctx, message) {
     ctx?.logger?.warn?.(`workspace-identity: ${message}`);
   } catch {
     /* 告警本身不能抛 */
+  }
+}
+
+/* ───────────── 用户可查询的状态入口 ─────────────
+ * 降级告警只写进宿主日志时，普通用户在 GUI 里看不到。注册一个只读工具，
+ * 让用户/agent 可以直接问「插件现在正常吗」。
+ */
+async function importDefineTool(specifier) {
+  try {
+    const mod = await import(specifier);
+    if (typeof mod.defineTool === 'function') return mod.defineTool;
+  } catch {
+    /* fall through */
+  }
+  return null;
+}
+
+async function resolveDefineTool() {
+  const direct = await importDefineTool('@deepseek-ai/dsh-tools');
+  if (direct) return direct;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const anchors = [
+    process.env.DSH_INSTALL_DIR,
+    process.resourcesPath ? join(process.resourcesPath, 'app.asar', 'dsh') : null,
+    join(dirname(process.execPath), 'resources', 'app.asar', 'dsh'),
+  ].filter(Boolean);
+  for (const anchor of anchors) {
+    try {
+      const require = createRequire(pathToFileURL(join(anchor, 'anchor.cjs')).href);
+      const resolved = require.resolve('@deepseek-ai/dsh-tools', { paths: [anchor] });
+      const viaAnchor = await importDefineTool(pathToFileURL(resolved).href);
+      if (viaAnchor) return viaAnchor;
+    } catch {
+      /* try next anchor */
+    }
+  }
+  return null;
+}
+
+/** 当前插件状态：给用户看的一句话 + 机器可读的降级项。 */
+export function buildStatus(ctx) {
+  const probe = probeCapabilities(ctx);
+  let records = {};
+  let renames = {};
+  try {
+    records = readRecords();
+  } catch {
+    records = {};
+  }
+  try {
+    renames = readRenames();
+  } catch {
+    renames = {};
+  }
+  return {
+    plugin: 'dsh-workspace-identity',
+    healthy: probe.ok,
+    degraded: !probe.ok,
+    missing: probe.missing,
+    message: probe.ok
+      ? '插件工作正常：接口齐全'
+      : `插件以降级模式运行，缺失接口：${probe.missing.join('、')}`,
+    records: Object.keys(records).length,
+    renames: Object.keys(renames).length,
+    paths: {
+      records: join(dshHome(), 'workspace-identity', 'records.json'),
+      renames: renamesPath(),
+      report: join(dshHome(), 'workspace-identity', 'reconcile-report.json'),
+    },
+  };
+}
+
+/** 注册只读状态工具；任何一步失败都只记警告。 */
+export async function registerStatusTool(ctx, warn, options = {}) {
+  const defineTool = options.defineTool ?? (await resolveDefineTool().catch(() => null));
+  if (!defineTool) {
+    warn?.('状态工具未注册：找不到 defineTool（@deepseek-ai/dsh-tools）');
+    return false;
+  }
+  const tools = service(ctx, 'tools');
+  if (typeof tools?.register !== 'function') {
+    warn?.('状态工具未注册：tools 服务不可用');
+    return false;
+  }
+  try {
+    tools.register(
+      defineTool({
+        name: 'workspace_identity_status',
+        description:
+          'Report whether dsh-workspace-identity is healthy after a DSH upgrade: which DSH interfaces it needs and whether any are missing, plus record/rename counts and file paths. Read-only.',
+        parameters: {},
+        output: { schema: { type: 'object', additionalProperties: true } },
+      }),
+      async () => buildStatus(ctx),
+    );
+    return true;
+  } catch (error) {
+    warn?.(`状态工具注册失败：${String(error?.message ?? error)}`);
+    return false;
   }
 }
 
@@ -908,7 +1007,7 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true, juncti
     // 结构不认识 = 可能 DSH 改了存储格式。绝不能静默失效。
     warnShape(
       ctx,
-      'workspace.json 里没有 tables.workspaces（DSH 可能改了存储格式）——自动改名修复已停用，其余功能不受影响',
+      'workspace.json 里没有 tables.workspaces（DSH 可能改了存储格式）——自动改名修复已停用，其余功能不受影响。可调用 workspace_identity_status 查看详情',
     )
     return []
   }
@@ -1130,6 +1229,9 @@ export function apply(ctx, config = {}) {
   }
 
   safe(() => ctx.effect(() => {
+    // 用户可查询的状态入口：降级时不是「什么都没发生」。
+    void registerStatusTool(ctx, warnOnce).catch(() => {})
+
     // 版本升级后如果某个接口被改名/移除，插件仍然加载，但必须让人看见降级项，
     // 而不是「装好了却什么都不做」。
     try {
@@ -1137,7 +1239,7 @@ export function apply(ctx, config = {}) {
       if (!probe.ok) {
         warnOnce(
           `检测到 ${probe.missing.length} 个 DSH 接口不可用（${probe.missing.join('、')}）——` +
-            `插件已进入降级模式，其余功能不受影响；如果 DSH 刚升级，请反馈这行输出`,
+            `插件已进入降级模式，其余功能不受影响。可让 agent 调用 workspace_identity_status 工具查看详情`,
         )
       }
     } catch {

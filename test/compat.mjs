@@ -158,6 +158,51 @@ check("apply() 在空上下文下不抛错", applyError === null, applyError?.me
   fsx.rmSync(home, { recursive: true, force: true });
 }
 
+/* ── 用户可查询的状态入口 ── */
+{
+  const healthyCtx = {
+    get: (name) =>
+      ({
+        workingDirectory: { get() {}, set() {} },
+        agents: { list: () => [] },
+        workspaceRegistry: { list: () => [] },
+        sessionPersistence: { readStoredLog() {}, resolveCurrentLog() {} },
+      })[name],
+  };
+  const status = mod.buildStatus(healthyCtx);
+  check("状态：接口齐全时 healthy=true", status.healthy === true, JSON.stringify(status).slice(0, 120));
+  check("状态：给出机器可读字段", typeof status.records === "number" && typeof status.paths?.records === "string", JSON.stringify(status.paths));
+
+  const brokenStatus = mod.buildStatus({ get: () => undefined });
+  check("状态：缺接口时 degraded=true", brokenStatus.degraded === true);
+  check("状态：列出缺失项", brokenStatus.missing.length === 6, JSON.stringify(brokenStatus.missing));
+  check("状态：message 里点名缺失接口", /降级模式/.test(brokenStatus.message), brokenStatus.message);
+
+  // 注册：有 tools 时成功、无 tools 时只告警
+  const registered = [];
+  const toolCtx = {
+    get: (name) =>
+      name === "tools"
+        ? {
+            register: (descriptor, handler) => {
+              registered.push({ descriptor, handler });
+            },
+          }
+        : undefined,
+  };
+  const warnings = [];
+  const fakeDefineTool = (config) => config;
+  const ok = await mod.registerStatusTool(toolCtx, (m) => warnings.push(m), { defineTool: fakeDefineTool });
+  check("状态工具：tools 可用时注册成功", ok === true, JSON.stringify(warnings));
+  check("状态工具：名字为 workspace_identity_status", registered[0]?.descriptor?.name === "workspace_identity_status", registered[0]?.descriptor?.name);
+  const output = await registered[0].handler();
+  check("状态工具：处理器返回 healthy 字段", typeof output?.healthy === "boolean", JSON.stringify(output).slice(0, 120));
+
+  const noToolsWarn = [];
+  const failed = await mod.registerStatusTool({ get: () => undefined }, (m) => noToolsWarn.push(m), { defineTool: fakeDefineTool });
+  check("状态工具：无 tools 时返回 false 并告警", failed === false && noToolsWarn.length > 0, JSON.stringify(noToolsWarn));
+}
+
 const passed = results.filter((r) => r.ok).length;
 for (const r of results) console.log(`${r.ok ? "PASS" : "FAIL"}  ${r.label}${r.detail ? `  (${r.detail})` : ""}`);
 console.log(`\n${passed}/${results.length} 通过`);
