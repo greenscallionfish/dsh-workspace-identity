@@ -12,9 +12,7 @@
 
 **一句话：工作区改名后，插件自动修复路径与会话归属；你只需重启 DSH 一次。**
 
-![dsh-workspace-identity](docs/assets/hero.svg)
-
-<p align="right"><img src="docs/assets/whale-girl.png" alt="鲸鱼娘" width="150"></p>
+![dsh-workspace-identity：工作区改名，会话继续工作](docs/assets/hero-zh.png)
 
 ---
 

@@ -8,13 +8,13 @@
 
 > Rename a workspace folder and keep DSH working. The plugin repairs paths and reclassifies sessions automatically; restart DSH once to finish recovery.
 
-![Workspace rename recovery](docs/assets/hero.svg)
+![Workspace rename recovery](docs/assets/hero-en.svg)
 
 ## What it fixes
 
 DSH stores workspace paths in several places: the active session directory, `workspace.json`, session log headers, and plugin link paths. Renaming a folder can leave those references pointing to a path that no longer exists. This plugin identifies the renamed workspace and repairs the references it owns.
 
-![Recovery flow after a workspace rename](docs/assets/flow.svg)
+![Recovery flow after a workspace rename](docs/assets/flow-en.svg)
 
 ## Install
 
