@@ -1,5 +1,28 @@
 # 更新记录
 
+## [1.0.0] — 2026-12-13
+
+### Changed — 版本兼容策略（针对 DSH 0.3.0-rc.1 无法加载的问题）
+
+- **根因**：`engines.dsh` 写成 `>=0.2.0-rc.1 <0.3.0-0`，上界把 0.3.0 的所有预发布也排除了，
+  于是 DSH 0.3.0-rc.1 直接判定 `incompatible-version` 并停用插件——代码本身并没有坏。
+- **声明改为单向下界** `>=0.2.0-rc.1`：不再有任何上界，未来 0.4 / 1.x 也不会被拒。
+- **不再硬依赖服务**：`inject` 由 `[workingDirectory, agents, workspaceRegistry]` 改为 `[]`。
+  以前任一服务改名就会让整个插件停摆；现在通过 `service(ctx, name)` 受保护读取，
+  缺什么只影响对应功能。
+- **降级可观测**：新增 `probeCapabilities()`，启动时探测 6 个关键接口，
+  缺失即在日志点名（「插件已进入降级模式」），不再静默失效。
+
+### Verified
+
+- 逐项核对 0.3.0-rc.1 源码：`workingDirectory.get/set/ensure`、`agents.list`、
+  `workspaceRegistry.attachSession/mutate/candidateMatches`、
+  `sessionPersistence.readStoredLog/resolveCurrentLog/persistBatch`、`agent/created`
+  全部存在且签名一致。
+- 新增 `test/compat.mjs`（19 项）：引擎范围接受 0.2.0-rc.1 ～ 1.0.0 且拒绝 0.1.9；
+  inject 为空；无直接服务访问；能力探测在敌对上下文不抛错；`apply()` 在空上下文不抛错。
+- 全套 127 项测试通过（25 + 60 + 6 + 10 + 19 + 7）。
+
 ## [0.9.2] — 2026-12-02
 
 ### Fixed

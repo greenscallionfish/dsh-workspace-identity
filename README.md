@@ -1,6 +1,6 @@
 # dsh-workspace-identity
 
-[![version](https://img.shields.io/badge/version-0.9.2-blue.svg)](https://github.com/greenscallionfish/dsh-workspace-identity/releases)
+[![version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/greenscallionfish/dsh-workspace-identity/releases)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
 [![tests](https://img.shields.io/badge/tests-108%20passing-brightgreen.svg)]()
@@ -134,6 +134,22 @@ dsh plugin --profile desktop add link:D:/dsh-plugins/dsh-workspace-identity
 
 三者可以共存：侧边栏菜单项与命名空间互不冲突。已有历史归位需求时，
 mover 的批量面板仍然是最快的路径。
+
+## 版本兼容策略
+
+**插件不会因为 DSH 升版本而被判定「不兼容」停用。**
+
+| 机制 | 做法 |
+| --- | --- |
+| `engines.dsh` | 只写下界 `>=0.2.0-rc.1`，**不设上界** —— 未来 0.4 / 1.x 都不会被拒 |
+| 服务依赖 | `inject = []`，不把任何服务声明为必需；缺服务时插件照常加载 |
+| 服务读取 | 一律走 `ctx.get()` 的受保护读取，任何一项缺失都不会抛错 |
+| 降级可见 | 启动时 `probeCapabilities()` 探测 6 个关键接口，缺失即在日志点名，不静默失效 |
+| 只读改动的失败面 | 所有写操作都有 try/catch，最坏情况是「这一项没生效」，而不是宿主起不来 |
+
+已实测：`0.2.0-rc.1` ~ `0.3.x` 的全套接口（`workingDirectory.get/set`、`agents.list`、
+`workspaceRegistry.attachSession/mutate`、`sessionPersistence.readStoredLog/resolveCurrentLog`、
+`agent/created` 事件）在 0.3.0-rc.1 上逐项核对存在且签名一致。
 
 ## 已知边界
 

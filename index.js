@@ -26,7 +26,8 @@ import { randomUUID } from 'node:crypto'
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 
 export const name = 'workspace-identity'
-export const inject = ['workingDirectory', 'agents', 'workspaceRegistry']
+// 不声明必需服务：缺少任何一项时插件仍要加载，并在 probeCapabilities() 里报出降级项。
+export const inject = []
 
 const MARKER = '.dsh-workspace-id'
 const MAX_RECORDS = 500
@@ -143,6 +144,44 @@ export function scanStoredSessions() {
     }
   }
   return found
+}
+
+/**
+ * Read an optional service without letting Cordis throw.
+ *
+ * Declaring services in `inject` makes them mandatory: if a future DSH renames one,
+ * the whole plugin goes inactive and the user sees no reason. Reading through `ctx.get`
+ * instead keeps the plugin loaded so it can at least report what is missing.
+ */
+export function service(ctx, name) {
+  try {
+    if (typeof ctx?.get === 'function') {
+      const value = ctx.get(name);
+      if (value !== undefined) return value;
+    }
+  } catch {
+    /* inactive context or unknown service */
+  }
+  try {
+    return ctx?.[name];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Which of the interfaces this plugin needs are actually usable right now. */
+export function probeCapabilities(ctx) {
+  const missing = [];
+  const expect = (label, value, methods) => {
+    for (const method of methods) {
+      if (typeof value?.[method] !== 'function') missing.push(`${label}.${method}`);
+    }
+  };
+  expect('workingDirectory', service(ctx, 'workingDirectory'), ['get', 'set']);
+  expect('agents', service(ctx, 'agents'), ['list']);
+  expect('workspaceRegistry', service(ctx, 'workspaceRegistry'), ['list']);
+  expect('sessionPersistence', service(ctx, 'sessionPersistence'), ['readStoredLog', 'resolveCurrentLog']);
+  return { ok: missing.length === 0, missing };
 }
 
 function readRecords() {
@@ -350,7 +389,7 @@ export async function heal(ctx, agent, { depth = 2, repoint = true, junction = f
 
   let cwd
   try {
-    cwd = ctx.workingDirectory.get(session)
+    cwd = service(ctx, 'workingDirectory')?.get?.(session)
   } catch {
     return null
   }
@@ -380,7 +419,7 @@ export async function heal(ctx, agent, { depth = 2, repoint = true, junction = f
   const found = findRenamed(cwd, id, depth)
   if (!found) return null
 
-  await ctx.workingDirectory.set(agent, found)
+  await service(ctx, 'workingDirectory')?.set?.(agent, found)
 
   const records = readRecords()
   records[found] = id
@@ -932,7 +971,7 @@ export async function sweepRegistry(ctx = null, { depth = 2, mark = true, juncti
 export async function sweep(ctx, { depth = 2, repoint = true, junction = false } = {}) {
   let agents = []
   try {
-    agents = ctx.agents?.list?.() ?? []
+    agents = service(ctx, 'agents')?.list?.() ?? []
   } catch {
     return []
   }
@@ -1045,6 +1084,20 @@ export function apply(ctx, config = {}) {
   }
 
   safe(() => ctx.effect(() => {
+    // 版本升级后如果某个接口被改名/移除，插件仍然加载，但必须让人看见降级项，
+    // 而不是「装好了却什么都不做」。
+    try {
+      const probe = probeCapabilities(ctx)
+      if (!probe.ok) {
+        warnOnce(
+          `检测到 ${probe.missing.length} 个 DSH 接口不可用（${probe.missing.join('、')}）——` +
+            `插件已进入降级模式，其余功能不受影响；如果 DSH 刚升级，请反馈这行输出`,
+        )
+      }
+    } catch {
+      /* 探测本身绝不影响加载 */
+    }
+
     // Stale records are dropped — but never a path some workspace still points at,
     // because that record is how we recognise where the folder went.
     try {
@@ -1118,8 +1171,8 @@ export function apply(ctx, config = {}) {
       try {
         // Packaging hazard: a link-installed plugin breaks when its own folder is renamed.
         try {
-          for (const agent of ctx.agents?.list?.() ?? []) {
-            const cwd = ctx.workingDirectory.get(agent.session)
+          for (const agent of service(ctx, 'agents')?.list?.() ?? []) {
+            const cwd = service(ctx, 'workingDirectory')?.get?.(agent.session)
             if (cwd && normalize(SELF_DIR).startsWith(`${normalize(cwd)}/`)) {
               warnOnce(
                 `插件自身位于工作区内（${SELF_DIR}）——工作区改名会让插件包不可用，建议把插件仓库移到固定目录或改用 github: 安装`,
