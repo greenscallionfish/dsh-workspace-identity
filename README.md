@@ -135,6 +135,34 @@ dsh plugin --profile desktop add link:D:/dsh-plugins/dsh-workspace-identity
 三者可以共存：侧边栏菜单项与命名空间互不冲突。已有历史归位需求时，
 mover 的批量面板仍然是最快的路径。
 
+## 更新 DSH 之后
+
+升级 DSH **不需要重装插件**。建议花 30 秒按这份清单确认一次：
+
+| # | 检查 | 期望结果 | 不符合时 |
+| --- | --- | --- | --- |
+| 1 | 插件页里的状态 | 仍显示「已启用」 | 几乎不会发生：v1.0.0 起引擎声明只有下界，不再因版本被禁 |
+| 2 | 应用能否启动 | 正常打开 | 插件加载期已做兜底，不会把宿主拖垮 |
+| 3 | 功能自检 | 让 agent 调用 `workspace_identity_status`，返回 `healthy: true` | 返回 `degraded` 时，把它给的 `missing` 数组贴给开发者即可定位 |
+| 4 | 宿主日志 | 没有「降级模式」「DSH 可能改了存储格式」 | 有的话说明对应功能已停用，其余功能仍可用 |
+
+**`workspace_identity_status` 会返回什么**
+
+```json
+{
+  "healthy": true,
+  "degraded": false,
+  "missing": [],
+  "message": "插件工作正常：接口齐全",
+  "records": 7,
+  "renames": 2,
+  "paths": { "records": "…", "renames": "…", "report": "…" }
+}
+```
+
+它还会列出 `workingDirectory` / `agents` / `workspaceRegistry` / `sessionPersistence`
+这四类接口中哪些不可用——升级导致接口改名时，这是最快的定位方式。
+
 ## 版本兼容策略
 
 **插件不会因为 DSH 升版本而被判定「不兼容」停用。**
